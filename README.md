@@ -1,5 +1,7 @@
 # binlog-rs
 
+[![CI](https://github.com/CollinCraig/binlog-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/binlog-rs/actions/workflows/ci.yml)
+
 A fast, zero-copy parser for ArduPilot DataFlash (`.bin`) logs, and a command
 line tool that turns a log into a flight-health report: vibration levels, an
 accelerometer FFT, EKF innovation checks and battery internal resistance.

@@ -1,0 +1,33 @@
+# binlog-rs
+
+A Rust parser for ArduPilot DataFlash (.bin) logs. The binlog CLI summarizes
+flights, reports vibration, EKF and battery metrics, and exports records.
+
+## Install and run
+
+    cargo install --git https://github.com/CollinCraig/binlog-rs binlog-cli
+    binlog summary flight.bin --json
+    binlog health flight.bin --battery lipo --cells 4 --json
+    binlog export flight.bin --type BAT --format csv
+    binlog export flight.bin --type IMU,VIBE --format jsonl --output imu_vibe.jsonl
+
+## Build and verify from the workspace root
+
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test --workspace
+    cargo build --release
+
+GitHub Actions runs these four checks on Ubuntu. The tests use synthetic data.
+Real-flight .bin files and hardware logs require separate validation.
+
+## Repository
+
+- Cargo.toml defines the workspace and release profile.
+- crates/binlog-core/src/reader.rs handles framing and recovery. format.rs
+  describes message layouts, and record.rs decodes fields from borrowed bytes.
+- crates/binlog-cli/src/cli.rs parses commands. summary.rs, health/ and
+  export.rs implement them. fft.rs computes accelerometer spectra.
+- Each crate has integration tests in its tests/ directory.
+- README.md documents CLI options, report fields and the SITL comparison.
+- LICENSE contains the MIT license.

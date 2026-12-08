@@ -1,0 +1,569 @@
+//! Command line parsing and the three commands.
+
+use std::fmt;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+
+use crate::export::{export, ExportError, ExportFormat};
+use crate::health::battery::{BatteryProfile, PROFILE_NAMES};
+use crate::health::{self, HealthOptions};
+use crate::summary;
+
+/// Exit code for success.
+pub const EXIT_OK: u8 = 0;
+/// Exit code when the input could not be read or the output not written.
+pub const EXIT_FAILURE: u8 = 1;
+/// Exit code for a command line that could not be understood.
+pub const EXIT_USAGE: u8 = 2;
+
+/// Buffer size of the export writer.
+const OUTPUT_BUFFER: usize = 256 * 1024;
+
+/// The help text printed by `binlog --help`.
+pub const USAGE: &str = "\
+binlog: fast reader for ArduPilot DataFlash (.bin) logs
+
+USAGE:
+    binlog summary <file.bin> [--json]
+    binlog health  <file.bin> [--battery <profile>] [--cells <N>] [--json]
+    binlog export  <file.bin> --type <TYPE[,TYPE...]> --format <csv|jsonl> [--output <path>]
+
+COMMANDS:
+    summary   File size, parse and recovery statistics, record counts per message
+              type, flight duration, mode transitions, errors, events, parameters.
+    health    Vibration (VIBE, IMU, accelerometer FFT), EKF innovations (XKF4 or
+              NKF4) and battery (BAT or CURR) checks with a verdict per subsystem.
+    export    Records of one or more message types as CSV or JSON Lines.
+
+OPTIONS:
+    --json               Print the report as JSON (summary, health).
+    --battery <profile>  Battery limits: lipo, liion, lipo-4s, liion-4s-21700.
+                         Default: lipo.
+    --cells <N>          Cell count. Default: from the profile, else detected from
+                         the highest voltage in the log.
+    --type <TYPES>       Message types to export, comma separated (for example
+                         BAT or IMU,VIBE). CSV takes exactly one type.
+    --format <FORMAT>    csv or jsonl.
+    --output <path>      Write the export to a file instead of standard output.
+    -h, --help           Print this help.
+    -V, --version        Print the version.
+
+EXIT CODES:
+    0  success    1  input or output error    2  invalid command line
+";
+
+/// A parsed command line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// `binlog summary`.
+    Summary {
+        /// Log file.
+        file: String,
+        /// Print JSON instead of text.
+        json: bool,
+    },
+    /// `binlog health`.
+    Health {
+        /// Log file.
+        file: String,
+        /// Battery profile and cell count.
+        options: HealthOptions,
+        /// Print JSON instead of text.
+        json: bool,
+    },
+    /// `binlog export`.
+    Export {
+        /// Log file.
+        file: String,
+        /// Message types to export.
+        types: Vec<String>,
+        /// Output format.
+        format: ExportFormat,
+        /// Output file, standard output if absent.
+        output: Option<String>,
+    },
+    /// `--help`.
+    Help,
+    /// `--version`.
+    Version,
+}
+
+/// A command line that could not be understood.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageError(pub String);
+
+impl fmt::Display for UsageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+fn usage<T>(message: impl Into<String>) -> Result<T, UsageError> {
+    Err(UsageError(message.into()))
+}
+
+/// Parses the arguments after the program name.
+pub fn parse(args: &[String]) -> Result<Command, UsageError> {
+    let Some(command) = args.first() else {
+        return usage("no command given");
+    };
+    match command.as_str() {
+        "-h" | "--help" | "help" => return Ok(Command::Help),
+        "-V" | "--version" => return Ok(Command::Version),
+        "summary" | "health" | "export" => {}
+        other => return usage(format!("unknown command '{other}'")),
+    }
+
+    let mut file: Option<String> = None;
+    let mut json = false;
+    let mut battery: Option<String> = None;
+    let mut cells: Option<String> = None;
+    let mut types: Option<String> = None;
+    let mut format: Option<String> = None;
+    let mut output: Option<String> = None;
+
+    let mut rest = args[1..].iter();
+    while let Some(arg) = rest.next() {
+        // Accept both "--flag value" and "--flag=value".
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
+            _ => (arg.as_str(), None),
+        };
+        let allowed: &[&str] = match command.as_str() {
+            "summary" => &["--json"],
+            "health" => &["--json", "--battery", "--cells"],
+            _ => &["--type", "--format", "--output"],
+        };
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            _ if flag.starts_with('-') && flag.len() > 1 && !allowed.contains(&flag) => {
+                return usage(format!("unknown option '{flag}' for '{command}'"));
+            }
+            "--json" => {
+                if inline.is_some() {
+                    return usage("--json takes no value");
+                }
+                json = true;
+            }
+            "--battery" | "--cells" | "--type" | "--format" | "--output" => {
+                let value = match inline.or_else(|| rest.next().cloned()) {
+                    Some(value) => value,
+                    None => return usage(format!("{flag} needs a value")),
+                };
+                let slot = match flag {
+                    "--battery" => &mut battery,
+                    "--cells" => &mut cells,
+                    "--type" => &mut types,
+                    "--format" => &mut format,
+                    _ => &mut output,
+                };
+                if slot.replace(value).is_some() {
+                    return usage(format!("{flag} given more than once"));
+                }
+            }
+            _ => {
+                if file.replace(arg.clone()).is_some() {
+                    return usage(format!("unexpected argument '{arg}'"));
+                }
+            }
+        }
+    }
+    let Some(file) = file else {
+        return usage(format!("'{command}' needs a log file"));
+    };
+
+    match command.as_str() {
+        "summary" => Ok(Command::Summary { file, json }),
+        "health" => {
+            let name = battery.as_deref().unwrap_or("lipo");
+            let Some(profile) = BatteryProfile::by_name(name) else {
+                return usage(format!(
+                    "unknown battery profile '{name}': choose from {}",
+                    PROFILE_NAMES.join(", ")
+                ));
+            };
+            let cells = match cells {
+                None => None,
+                Some(text) => match text.parse::<u32>() {
+                    Ok(n) if (1..=32).contains(&n) => Some(n),
+                    _ => {
+                        return usage(format!(
+                            "--cells must be a number from 1 to 32, got '{text}'"
+                        ))
+                    }
+                },
+            };
+            Ok(Command::Health {
+                file,
+                options: HealthOptions { profile, cells },
+                json,
+            })
+        }
+        _ => {
+            let Some(types) = types else {
+                return usage("export needs --type <TYPE[,TYPE...]>");
+            };
+            let types: Vec<String> = types
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if types.is_empty() {
+                return usage("--type needs at least one message type");
+            }
+            let Some(format) = format else {
+                return usage("export needs --format <csv|jsonl>");
+            };
+            let Some(format) = ExportFormat::from_name(&format) else {
+                return usage(format!("unknown format '{format}': choose csv or jsonl"));
+            };
+            if format == ExportFormat::Csv && types.len() != 1 {
+                return usage(ExportError::CsvNeedsOneType(types.len()).to_string());
+            }
+            Ok(Command::Export {
+                file,
+                types,
+                format,
+                output,
+            })
+        }
+    }
+}
+
+fn read_log(path: &str, stderr: &mut dyn Write) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(data) => Some(data),
+        Err(err) => {
+            let _ = writeln!(stderr, "binlog: cannot read {path}: {err}");
+            None
+        }
+    }
+}
+
+/// Writes to standard output. A closed pipe (`binlog ... | head`) is a
+/// normal way for the reader to stop and counts as success.
+fn finish(result: io::Result<()>, stderr: &mut dyn Write) -> u8 {
+    match result {
+        Ok(()) => EXIT_OK,
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => EXIT_OK,
+        Err(err) => {
+            let _ = writeln!(stderr, "binlog: write failed: {err}");
+            EXIT_FAILURE
+        }
+    }
+}
+
+fn print_json<T: serde::Serialize>(report: &T, stdout: &mut dyn Write) -> io::Result<()> {
+    serde_json::to_writer_pretty(&mut *stdout, report).map_err(io::Error::from)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()
+}
+
+/// Runs a command line and returns the process exit code.
+///
+/// `args` are the arguments after the program name. Reports go to `stdout`,
+/// diagnostics to `stderr`.
+pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    let command = match parse(args) {
+        Ok(command) => command,
+        Err(err) => {
+            let _ = writeln!(stderr, "binlog: {err}\n\n{USAGE}");
+            return EXIT_USAGE;
+        }
+    };
+    match command {
+        Command::Help => finish(stdout.write_all(USAGE.as_bytes()), stderr),
+        Command::Version => finish(
+            writeln!(stdout, "binlog {}", env!("CARGO_PKG_VERSION")),
+            stderr,
+        ),
+        Command::Summary { file, json } => {
+            let Some(data) = read_log(&file, stderr) else {
+                return EXIT_FAILURE;
+            };
+            let report = summary::summarize(&data, &file);
+            let result = if json {
+                print_json(&report, stdout)
+            } else {
+                stdout
+                    .write_all(summary::render_text(&report).as_bytes())
+                    .and_then(|()| stdout.flush())
+            };
+            finish(result, stderr)
+        }
+        Command::Health {
+            file,
+            options,
+            json,
+        } => {
+            let Some(data) = read_log(&file, stderr) else {
+                return EXIT_FAILURE;
+            };
+            let report = health::analyze(&data, &file, &options);
+            let result = if json {
+                print_json(&report, stdout)
+            } else {
+                stdout
+                    .write_all(health::render_text(&report).as_bytes())
+                    .and_then(|()| stdout.flush())
+            };
+            finish(result, stderr)
+        }
+        Command::Export {
+            file,
+            types,
+            format,
+            output,
+        } => {
+            let Some(data) = read_log(&file, stderr) else {
+                return EXIT_FAILURE;
+            };
+            let result = match &output {
+                Some(path) => match File::create(path) {
+                    Ok(handle) => {
+                        let mut writer = BufWriter::with_capacity(OUTPUT_BUFFER, handle);
+                        export(&data, &types, format, &mut writer)
+                    }
+                    Err(err) => {
+                        let _ = writeln!(stderr, "binlog: cannot create {path}: {err}");
+                        return EXIT_FAILURE;
+                    }
+                },
+                None => {
+                    let mut writer = BufWriter::with_capacity(OUTPUT_BUFFER, &mut *stdout);
+                    export(&data, &types, format, &mut writer)
+                }
+            };
+            match result {
+                Ok(outcome) => {
+                    for (name, rows) in &outcome.rows {
+                        if *rows == 0 {
+                            let _ =
+                                writeln!(stderr, "binlog: warning: no {name} records in {file}");
+                        }
+                    }
+                    if let Some(path) = &output {
+                        let _ = writeln!(
+                            stderr,
+                            "binlog: wrote {} records to {path}",
+                            outcome.total_rows()
+                        );
+                    }
+                    EXIT_OK
+                }
+                Err(ExportError::Io(err)) => finish(Err(err), stderr),
+                Err(err) => {
+                    let _ = writeln!(stderr, "binlog: {err}");
+                    EXIT_USAGE
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::health::battery::Chemistry;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn parse_line(line: &str) -> Result<Command, UsageError> {
+        parse(&args(line))
+    }
+
+    #[test]
+    fn summary_command() {
+        assert_eq!(
+            parse_line("summary flight.bin"),
+            Ok(Command::Summary {
+                file: "flight.bin".into(),
+                json: false
+            })
+        );
+        assert_eq!(
+            parse_line("summary --json flight.bin"),
+            Ok(Command::Summary {
+                file: "flight.bin".into(),
+                json: true
+            })
+        );
+        assert!(parse_line("summary")
+            .unwrap_err()
+            .0
+            .contains("needs a log file"));
+        assert!(parse_line("summary a.bin b.bin")
+            .unwrap_err()
+            .0
+            .contains("unexpected argument"));
+        assert!(parse_line("summary a.bin --cells 4")
+            .unwrap_err()
+            .0
+            .contains("unknown option"));
+        assert!(parse_line("summary a.bin --json=1")
+            .unwrap_err()
+            .0
+            .contains("takes no value"));
+    }
+
+    #[test]
+    fn health_command() {
+        let Ok(Command::Health {
+            file,
+            options,
+            json,
+        }) = parse_line("health f.bin")
+        else {
+            panic!("expected a health command");
+        };
+        assert_eq!((file.as_str(), json), ("f.bin", false));
+        assert_eq!(options.profile.name, "lipo");
+        assert_eq!(options.cells, None);
+        assert_eq!(options, HealthOptions::default());
+
+        let Ok(Command::Health { options, json, .. }) =
+            parse_line("health f.bin --battery liion-4s-21700 --cells 6 --json")
+        else {
+            panic!("expected a health command");
+        };
+        assert!(json);
+        assert_eq!(options.profile.chemistry, Chemistry::Liion);
+        assert_eq!(options.profile.cells, Some(4));
+        assert_eq!(options.cells, Some(6));
+
+        let Ok(Command::Health { options, .. }) =
+            parse_line("health --battery=liion --cells=3 f.bin")
+        else {
+            panic!("expected a health command");
+        };
+        assert_eq!((options.profile.name, options.cells), ("liion", Some(3)));
+
+        for name in PROFILE_NAMES {
+            assert!(parse_line(&format!("health f.bin --battery {name}")).is_ok());
+        }
+        let err = parse_line("health f.bin --battery nimh").unwrap_err();
+        assert!(
+            err.0.contains("lipo, liion, lipo-4s, liion-4s-21700"),
+            "{err}"
+        );
+        assert!(parse_line("health f.bin --cells 0").is_err());
+        assert!(parse_line("health f.bin --cells four").is_err());
+        assert!(parse_line("health f.bin --cells")
+            .unwrap_err()
+            .0
+            .contains("needs a value"));
+        assert!(parse_line("health f.bin --cells 3 --cells 4")
+            .unwrap_err()
+            .0
+            .contains("more than once"));
+        assert!(parse_line("health f.bin --type BAT").is_err());
+    }
+
+    #[test]
+    fn export_command() {
+        assert_eq!(
+            parse_line("export f.bin --type BAT --format csv"),
+            Ok(Command::Export {
+                file: "f.bin".into(),
+                types: vec!["BAT".into()],
+                format: ExportFormat::Csv,
+                output: None
+            })
+        );
+        assert_eq!(
+            parse_line("export --format=jsonl --type=IMU,VIBE,,BAT --output out.jsonl f.bin"),
+            Ok(Command::Export {
+                file: "f.bin".into(),
+                types: vec!["IMU".into(), "VIBE".into(), "BAT".into()],
+                format: ExportFormat::Jsonl,
+                output: Some("out.jsonl".into())
+            })
+        );
+        let err = parse_line("export f.bin --type IMU,BAT --format csv").unwrap_err();
+        assert!(err.0.contains("exactly one message type"), "{err}");
+        assert!(parse_line("export f.bin --format csv")
+            .unwrap_err()
+            .0
+            .contains("--type"));
+        assert!(parse_line("export f.bin --type BAT")
+            .unwrap_err()
+            .0
+            .contains("--format"));
+        assert!(parse_line("export f.bin --type BAT --format xml")
+            .unwrap_err()
+            .0
+            .contains("csv or jsonl"));
+        assert!(parse_line("export f.bin --type , --format csv").is_err());
+        assert!(parse_line("export f.bin --type BAT --format csv --json").is_err());
+    }
+
+    #[test]
+    fn help_version_and_errors() {
+        assert_eq!(parse_line("--help"), Ok(Command::Help));
+        assert_eq!(parse_line("-h"), Ok(Command::Help));
+        assert_eq!(parse_line("help"), Ok(Command::Help));
+        assert_eq!(parse_line("health --help"), Ok(Command::Help));
+        assert_eq!(parse_line("--version"), Ok(Command::Version));
+        assert_eq!(parse_line("-V"), Ok(Command::Version));
+        assert!(parse_line("").unwrap_err().0.contains("no command"));
+        assert!(parse_line("frobnicate f.bin")
+            .unwrap_err()
+            .0
+            .contains("unknown command"));
+    }
+
+    #[test]
+    fn run_reports_usage_and_missing_files() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(&args("--help"), &mut out, &mut err), EXIT_OK);
+        assert!(String::from_utf8_lossy(&out).contains("USAGE:"));
+        assert!(err.is_empty());
+
+        let mut out = Vec::new();
+        assert_eq!(run(&args("--version"), &mut out, &mut err), EXIT_OK);
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            format!("binlog {}\n", env!("CARGO_PKG_VERSION"))
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(&args("bogus"), &mut out, &mut err), EXIT_USAGE);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("unknown command 'bogus'") && text.contains("USAGE:"));
+
+        let mut err = Vec::new();
+        let code = run(
+            &args("summary /nonexistent/dir/missing.bin"),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, EXIT_FAILURE);
+        assert!(String::from_utf8_lossy(&err).contains("cannot read /nonexistent/dir/missing.bin"));
+    }
+
+    #[test]
+    fn usage_text_is_ascii_and_documents_every_command() {
+        assert!(USAGE.is_ascii());
+        for needle in [
+            "summary",
+            "health",
+            "export",
+            "--battery",
+            "--cells",
+            "--type",
+            "--format",
+            "--output",
+            "--json",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
+    }
+}

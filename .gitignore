@@ -1,0 +1,11 @@
+/target/
+**/*.rs.bk
+*.bin
+*.BIN
+*.tlog
+*.tlog.raw
+*.csv
+*.jsonl
+.DS_Store
+.idea/
+.vscode/

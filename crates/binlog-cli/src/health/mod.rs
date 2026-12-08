@@ -1,0 +1,1027 @@
+//! `binlog health`: vibration, estimator and battery checks with a verdict
+//! per subsystem.
+//!
+//! The log is read once. Records of interest are copied into compact
+//! series (the only allocations, and they are per message stream, not per
+//! record); the three analyses then run on those series.
+
+pub mod battery;
+pub mod ekf;
+pub mod vibration;
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use binlog_core::{FieldType, FormatDef, Reader, Record};
+use serde::Serialize;
+
+use crate::common::{
+    round_to, FileInfo, ParseInfo, TimeField, TimeRange, ToolInfo, Verdict, SCHEMA_VERSION,
+};
+use crate::names::Vehicle;
+
+use battery::{BatteryProfile, BatteryReport, BatterySeries};
+use ekf::{EkfCores, EkfFamily, EkfReport, EkfSample};
+use vibration::{AccelSeries, VibeAcc, VibrationReport};
+
+/// Options of the health command.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HealthOptions {
+    /// Battery chemistry profile.
+    pub profile: BatteryProfile,
+    /// Cell count from `--cells`, overriding detection and the profile.
+    pub cells: Option<u32>,
+}
+
+impl Default for HealthOptions {
+    fn default() -> Self {
+        Self {
+            profile: battery::LIPO,
+            cells: None,
+        }
+    }
+}
+
+/// Time span and firmware of the flight.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FlightInfo {
+    /// Smallest `TimeUS` in the log, microseconds since boot.
+    pub first_time_us: Option<u64>,
+    /// Largest `TimeUS` in the log.
+    pub last_time_us: Option<u64>,
+    /// Seconds between the two.
+    pub duration_s: Option<f64>,
+    /// Vehicle type from the firmware banner.
+    pub vehicle: Option<&'static str>,
+    /// Firmware banner.
+    pub firmware: Option<String>,
+}
+
+/// The verdict of every subsystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Verdicts {
+    /// Vibration and clipping.
+    pub vibration: Verdict,
+    /// Estimator innovations and faults.
+    pub ekf: Verdict,
+    /// Battery voltage, resistance and sag.
+    pub battery: Verdict,
+}
+
+/// The complete `health` report. Its JSON form is the stable output of
+/// `binlog health --json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct HealthReport {
+    /// Version of this document layout.
+    pub schema_version: u32,
+    /// Program that wrote the report.
+    pub tool: ToolInfo,
+    /// Always `"health"`.
+    pub command: &'static str,
+    /// Input file.
+    pub file: FileInfo,
+    /// Parse and recovery statistics.
+    pub parse: ParseInfo,
+    /// Time span and firmware.
+    pub flight: FlightInfo,
+    /// Worst subsystem verdict; `no_data` if no subsystem had data.
+    pub overall: Verdict,
+    /// Verdict per subsystem.
+    pub verdicts: Verdicts,
+    /// Vibration section.
+    pub vibration: VibrationReport,
+    /// Estimator section.
+    pub ekf: EkfReport,
+    /// Battery section.
+    pub battery: BatteryReport,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Instance {
+    Field(usize),
+    Fixed(u8),
+}
+
+impl Instance {
+    #[inline]
+    fn read(self, record: &Record<'_, '_>) -> u8 {
+        match self {
+            Self::Field(index) => record.u64(index).map_or(0, |v| v.min(255) as u8),
+            Self::Fixed(instance) => instance,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Clip {
+    None,
+    /// One counter for the IMU named in the record.
+    Single(usize),
+    /// Old layout: one record carries the counters of three IMUs.
+    PerImu([usize; 3]),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Other,
+    Msg {
+        text: usize,
+    },
+    Vibe {
+        imu: Instance,
+        axes: [usize; 3],
+        clip: Clip,
+    },
+    Accel {
+        source: &'static str,
+        instance: Instance,
+        sample_time: Option<usize>,
+        axes: [usize; 3],
+    },
+    Ekf {
+        family: EkfFamily,
+        core: Instance,
+        ratios: [usize; 4],
+        fs: Option<usize>,
+        ts: Option<usize>,
+        ss: Option<usize>,
+        pi: Option<usize>,
+    },
+    Bat {
+        is_bat: bool,
+        instance: Instance,
+        volt: usize,
+        curr: Option<usize>,
+        mah: Option<usize>,
+        res: Option<usize>,
+        volt_scale: f64,
+        curr_scale: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Plan {
+    time: Option<TimeField>,
+    kind: Kind,
+}
+
+/// Old logs store volts and amps as integers in hundredths.
+fn integer_scale(format: &FormatDef, index: usize) -> f64 {
+    match format.fields().get(index).map(|f| f.ty()) {
+        Some(FieldType::I16 | FieldType::U16 | FieldType::I32 | FieldType::U32) => 0.01,
+        _ => 1.0,
+    }
+}
+
+impl Plan {
+    fn new(format: &FormatDef) -> Self {
+        let index = |name: &str| format.field_index(name);
+        let three = |a: &str, b: &str, c: &str| Some([index(a)?, index(b)?, index(c)?]);
+        let instance = |names: &[&str], fixed: u8| {
+            names
+                .iter()
+                .find_map(|name| index(name))
+                .map_or(Instance::Fixed(fixed), Instance::Field)
+        };
+        let accel = |source: &'static str, fixed: u8| {
+            three("AccX", "AccY", "AccZ").map(|axes| Kind::Accel {
+                source,
+                instance: instance(&["I"], fixed),
+                sample_time: index("SampleUS"),
+                axes,
+            })
+        };
+        let ekf = |family: EkfFamily| {
+            Some(Kind::Ekf {
+                family,
+                core: instance(&["C"], 0),
+                ratios: [index("SV")?, index("SP")?, index("SH")?, index("SM")?],
+                fs: index("FS"),
+                ts: index("TS"),
+                ss: index("SS"),
+                pi: index("PI"),
+            })
+        };
+        let bat = |is_bat: bool, fixed: u8| {
+            let volt = index("Volt")?;
+            let curr = index("Curr");
+            Some(Kind::Bat {
+                is_bat,
+                instance: instance(&["Inst", "Instance", "I"], fixed),
+                volt,
+                curr,
+                mah: index("CurrTot"),
+                res: index("Res"),
+                volt_scale: integer_scale(format, volt),
+                curr_scale: curr.map_or(1.0, |c| integer_scale(format, c)),
+            })
+        };
+        let kind = match format.name() {
+            "MSG" => index("Message").map(|text| Kind::Msg { text }),
+            "VIBE" => three("VibeX", "VibeY", "VibeZ").map(|axes| Kind::Vibe {
+                imu: instance(&["IMU"], 0),
+                axes,
+                clip: match (index("Clip"), three("Clip0", "Clip1", "Clip2")) {
+                    (Some(single), _) => Clip::Single(single),
+                    (None, Some(per_imu)) => Clip::PerImu(per_imu),
+                    (None, None) => Clip::None,
+                },
+            }),
+            "IMU" => accel("IMU", 0),
+            "IMU2" => accel("IMU", 1),
+            "IMU3" => accel("IMU", 2),
+            "ACC" | "ACC1" => accel("ACC", 0),
+            "ACC2" => accel("ACC", 1),
+            "ACC3" => accel("ACC", 2),
+            "XKF4" => ekf(EkfFamily::Xkf),
+            "NKF4" => ekf(EkfFamily::Nkf),
+            "BAT" => bat(true, 0),
+            "BAT2" => bat(true, 1),
+            "CURR" => bat(false, 0),
+            "CUR2" => bat(false, 1),
+            _ => None,
+        };
+        Self {
+            time: TimeField::find(format),
+            kind: kind.unwrap_or(Kind::Other),
+        }
+    }
+}
+
+/// Everything the health analyses need, collected in one pass.
+#[derive(Debug, Default)]
+struct Collected {
+    time: TimeRange,
+    vehicle: Option<Vehicle>,
+    firmware: Option<String>,
+    vibe: BTreeMap<u8, VibeAcc>,
+    accel: BTreeMap<(&'static str, u8), AccelSeries>,
+    xkf: EkfCores,
+    nkf: EkfCores,
+    bat: BatterySeries,
+    curr: BatterySeries,
+}
+
+fn collect(reader: &mut Reader<'_>) -> Collected {
+    let mut out = Collected::default();
+    let mut plans: Vec<Option<Plan>> = Vec::new();
+    while let Some(record) = reader.next_record() {
+        let format = record.format();
+        let slot = format.serial() as usize;
+        if slot >= plans.len() {
+            plans.resize(slot + 1, None);
+        }
+        let plan = *plans[slot].get_or_insert_with(|| Plan::new(format));
+        let stamp = plan.time.and_then(|field| field.read(&record));
+        if let Some(stamp) = stamp {
+            out.time.add(stamp);
+        }
+        let stamp = stamp.unwrap_or(0);
+        let float = |index: usize| record.f64(index).unwrap_or(f64::NAN);
+        let optional = |index: Option<usize>| index.and_then(|i| record.f64(i)).unwrap_or(f64::NAN);
+        match plan.kind {
+            Kind::Other => {}
+            Kind::Msg { text } => {
+                if out.vehicle.is_none() {
+                    if let Some(text) = record.str(text) {
+                        if let Some(vehicle) = Vehicle::from_banner(text) {
+                            out.vehicle = Some(vehicle);
+                            out.firmware = Some(text.trim().to_owned());
+                        }
+                    }
+                }
+            }
+            Kind::Accel {
+                source,
+                instance,
+                sample_time,
+                axes,
+            } => {
+                let t = sample_time.and_then(|i| record.u64(i)).unwrap_or(stamp);
+                out.accel
+                    .entry((source, instance.read(&record)))
+                    .or_default()
+                    .push(
+                        t,
+                        float(axes[0]) as f32,
+                        float(axes[1]) as f32,
+                        float(axes[2]) as f32,
+                    );
+            }
+            Kind::Vibe { imu, axes, clip } => {
+                let levels = [float(axes[0]), float(axes[1]), float(axes[2])];
+                match clip {
+                    Clip::PerImu(columns) => {
+                        for (imu, column) in columns.into_iter().enumerate() {
+                            out.vibe
+                                .entry(imu as u8)
+                                .or_default()
+                                .add(levels, record.f64(column));
+                        }
+                    }
+                    Clip::Single(column) => out
+                        .vibe
+                        .entry(imu.read(&record))
+                        .or_default()
+                        .add(levels, record.f64(column)),
+                    Clip::None => out
+                        .vibe
+                        .entry(imu.read(&record))
+                        .or_default()
+                        .add(levels, None),
+                }
+            }
+            Kind::Ekf {
+                family,
+                core,
+                ratios,
+                fs,
+                ts,
+                ss,
+                pi,
+            } => {
+                let bits = |index: Option<usize>| index.and_then(|i| record.u64(i)).unwrap_or(0);
+                let sample = EkfSample {
+                    t_us: stamp,
+                    sv: float(ratios[0]),
+                    sp: float(ratios[1]),
+                    sh: float(ratios[2]),
+                    sm: float(ratios[3]),
+                    fs: bits(fs),
+                    ts: bits(ts),
+                    ss: bits(ss),
+                    pi: pi.and_then(|i| record.i64(i)),
+                };
+                let cores = match family {
+                    EkfFamily::Xkf => &mut out.xkf,
+                    EkfFamily::Nkf => &mut out.nkf,
+                };
+                cores.entry(core.read(&record)).or_default().push(sample);
+            }
+            Kind::Bat {
+                is_bat,
+                instance,
+                volt,
+                curr,
+                mah,
+                res,
+                volt_scale,
+                curr_scale,
+            } => {
+                if instance.read(&record) == 0 {
+                    let series = if is_bat { &mut out.bat } else { &mut out.curr };
+                    series.push(
+                        stamp as f64 / 1e6,
+                        float(volt) * volt_scale,
+                        optional(curr) * curr_scale,
+                        optional(mah),
+                        optional(res),
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads a log image and builds its health report.
+pub fn analyze(data: &[u8], path: &str, options: &HealthOptions) -> HealthReport {
+    let mut reader = Reader::new(data);
+    let collected = collect(&mut reader);
+    let stats = reader.stats();
+
+    let vibration = vibration::analyze(&collected.vibe, &collected.accel);
+    let (family, cores) = if collected.xkf.values().any(|s| !s.is_empty()) {
+        (Some(EkfFamily::Xkf), &collected.xkf)
+    } else if collected.nkf.values().any(|s| !s.is_empty()) {
+        (Some(EkfFamily::Nkf), &collected.nkf)
+    } else {
+        (None, &collected.xkf)
+    };
+    let ekf = ekf::analyze(family, cores);
+    let (series, source) = if collected.bat.is_empty() {
+        (&collected.curr, "CURR")
+    } else {
+        (&collected.bat, "BAT")
+    };
+    let battery = battery::analyze(series, &options.profile, options.cells, source, 0);
+
+    let verdicts = Verdicts {
+        vibration: vibration.verdict,
+        ekf: ekf.verdict,
+        battery: battery.verdict,
+    };
+    HealthReport {
+        schema_version: SCHEMA_VERSION,
+        tool: ToolInfo::current(),
+        command: "health",
+        file: FileInfo {
+            path: path.to_owned(),
+            size_bytes: data.len() as u64,
+        },
+        parse: stats.into(),
+        flight: FlightInfo {
+            first_time_us: collected.time.first(),
+            last_time_us: collected.time.last(),
+            duration_s: collected.time.duration_s().map(|d| round_to(d, 6)),
+            vehicle: collected.vehicle.map(Vehicle::name),
+            firmware: collected.firmware,
+        },
+        overall: verdicts.vibration.max(verdicts.ekf).max(verdicts.battery),
+        verdicts,
+        vibration,
+        ekf,
+        battery,
+    }
+}
+
+fn opt(value: Option<f64>, digits: usize, unit: &str) -> String {
+    match value {
+        Some(v) => format!("{v:.digits$}{unit}"),
+        None => String::from("n/a"),
+    }
+}
+
+/// Renders the report as plain text for a terminal.
+pub fn render_text(report: &HealthReport) -> String {
+    let mut out = String::new();
+    let label = |v: Verdict| v.label().to_uppercase();
+    let _ = writeln!(out, "File:      {}", report.file.path);
+    if let Some(firmware) = &report.flight.firmware {
+        let _ = writeln!(out, "Firmware:  {firmware}");
+    }
+    let _ = writeln!(
+        out,
+        "Duration:  {}   Records: {}   Parse: {}",
+        opt(report.flight.duration_s, 1, " s"),
+        report.parse.records_parsed,
+        crate::summary::parse_status(&report.parse)
+    );
+    let _ = writeln!(out, "Overall:   {}", label(report.overall));
+
+    let v = &report.vibration;
+    let _ = writeln!(out, "\nVibration: {}", label(v.verdict));
+    for reason in &v.reasons {
+        let _ = writeln!(out, "  ! {reason}");
+    }
+    for vibe in &v.vibe {
+        let _ = writeln!(
+            out,
+            "  VIBE imu {}: peak x/y/z {:.2}/{:.2}/{:.2}  mean {:.2}/{:.2}/{:.2} m/s/s  clips {}",
+            vibe.imu,
+            vibe.x.peak,
+            vibe.y.peak,
+            vibe.z.peak,
+            vibe.x.mean,
+            vibe.y.mean,
+            vibe.z.mean,
+            vibe.clip_count
+        );
+    }
+    for accel in &v.accel {
+        let _ = writeln!(
+            out,
+            "  {} {}: AC RMS x/y/z {:.3}/{:.3}/{:.3} m/s/s at {} ({} samples)",
+            accel.source,
+            accel.instance,
+            accel.x.ac_rms,
+            accel.y.ac_rms,
+            accel.z.ac_rms,
+            opt(accel.sample_rate_hz, 1, " Hz"),
+            accel.samples
+        );
+    }
+    if let Some(fft) = &v.fft {
+        let _ = writeln!(
+            out,
+            "  FFT {} {}: {:.1} Hz sample rate, window {} ({}), {} segments, {:.3} Hz per bin",
+            fft.source,
+            fft.instance,
+            fft.sample_rate_hz,
+            fft.window_size,
+            fft.window,
+            fft.segments,
+            fft.resolution_hz
+        );
+        for (name, axis) in [("x", &fft.axes.x), ("y", &fft.axes.y), ("z", &fft.axes.z)] {
+            let peaks: Vec<String> = axis
+                .peaks
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{:.1} Hz ({:.4} m/s/s, PSD {:.3e})",
+                        p.freq_hz, p.amp_ms2, p.psd
+                    )
+                })
+                .collect();
+            let _ = writeln!(out, "    {name} peaks: {}", peaks.join(", "));
+        }
+        for band in &fft.bands {
+            let _ = writeln!(
+                out,
+                "    band {:>5.1}-{:<5.1} Hz  RMS x/y/z {:.4}/{:.4}/{:.4} m/s/s",
+                band.lo_hz, band.hi_hz, band.rms_ms2.x, band.rms_ms2.y, band.rms_ms2.z
+            );
+        }
+        if let Some(note) = &fft.note {
+            let _ = writeln!(out, "    note: {note}");
+        }
+    }
+
+    let e = &report.ekf;
+    let _ = writeln!(out, "\nEKF:       {}", label(e.verdict));
+    for reason in &e.reasons {
+        let _ = writeln!(out, "  ! {reason}");
+    }
+    if let (Some(source), Some(ratios), Some(flags)) = (e.source, &e.ratios, &e.flags) {
+        let _ = writeln!(
+            out,
+            "  {source} ({}, {} samples), lane switches {}",
+            e.selection.unwrap_or("?"),
+            e.samples,
+            e.lane_switches
+        );
+        for (name, r) in [
+            ("SV velocity", ratios.sv),
+            ("SP position", ratios.sp),
+            ("SH height", ratios.sh),
+            ("SM magnetometer", ratios.sm),
+        ] {
+            let _ = writeln!(out, "    {name:<16} peak {:.3}  p95 {:.3}", r.peak, r.p95);
+        }
+        let _ = writeln!(
+            out,
+            "    FS (faults) 0x{:x}  TS (timeouts) 0x{:x}  SS (solution) last 0x{:x}",
+            flags.fault_status_or, flags.timeout_status_or, flags.solution_status_last
+        );
+    }
+
+    let b = &report.battery;
+    let _ = writeln!(out, "\nBattery:   {}", label(b.verdict));
+    for reason in &b.reasons {
+        let _ = writeln!(out, "  ! {reason}");
+    }
+    if let (Some(source), Some(cells), Some(voltage)) = (b.source, b.cells, &b.voltage) {
+        let _ = writeln!(
+            out,
+            "  {source} instance {}, profile {} ({} cells, {})",
+            b.instance.unwrap_or(0),
+            b.profile,
+            cells,
+            b.cells_source.unwrap_or("?")
+        );
+        let _ = writeln!(
+            out,
+            "    voltage start/end {:.2}/{:.2} V  min/max {:.2}/{:.2} V  min cell {}",
+            voltage.start_v,
+            voltage.end_v,
+            voltage.min_v,
+            voltage.max_v,
+            opt(b.min_cell_v, 3, " V")
+        );
+        if let Some(current) = &b.current {
+            let _ = writeln!(
+                out,
+                "    current peak {:.1} A  mean {:.1} A  used {}",
+                current.peak_a,
+                current.mean_a,
+                opt(b.consumed_mah, 0, " mAh")
+            );
+        }
+        if let Some(sag) = &b.sag {
+            let _ = writeln!(
+                out,
+                "    sag {:.2} V ({:.3} V per cell) from {:.2} V at rest ({})",
+                sag.max_sag_v, sag.max_sag_v_per_cell, sag.rest_v, sag.rest_source
+            );
+        }
+        if let Some(ir) = &b.ir {
+            let _ = writeln!(
+                out,
+                "    resistance dV/dI {} ({} per cell, {}), autopilot {}",
+                opt(ir.estimated_mohm, 1, " mOhm"),
+                opt(ir.per_cell_mohm, 1, " mOhm"),
+                ir.quality,
+                opt(ir.logged_res_mohm, 1, " mOhm")
+            );
+        }
+    }
+    for note in &b.notes {
+        let _ = writeln!(out, "    note: {note}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use binlog_core::synth::{LogBuilder, Val};
+    use std::f64::consts::PI;
+
+    /// Builds a 60 s, 4S flight with a 400 Hz IMU carrying a tone per axis.
+    fn flight(vibe_z: f64, ekf_peak: f64, cell_v: f64) -> Vec<u8> {
+        let mut log = LogBuilder::new();
+        log.add_format(10, "MSG", "QZ", "TimeUS,Message").unwrap();
+        log.add_format(
+            11,
+            "IMU",
+            "QBffffffIIfBBHH",
+            "TimeUS,I,GyrX,GyrY,GyrZ,AccX,AccY,AccZ,EG,EA,T,GH,AH,GHz,AHz",
+        )
+        .unwrap();
+        log.add_format(12, "VIBE", "QBfffI", "TimeUS,IMU,VibeX,VibeY,VibeZ,Clip")
+            .unwrap();
+        log.add_format(
+            13,
+            "XKF4",
+            "QBcccccfffHBIHb",
+            "TimeUS,C,SV,SP,SH,SM,SVT,errRP,OFN,OFE,FS,TS,SS,GPS,PI",
+        )
+        .unwrap();
+        log.add_format(
+            14,
+            "BAT",
+            "QBfffffcfBBB",
+            "TimeUS,Inst,Volt,VoltR,Curr,CurrTot,EnrgTot,Temp,Res,RemPct,H,SH",
+        )
+        .unwrap();
+        log.add_record(
+            10,
+            &[
+                Val::UInt(1_000_000),
+                Val::Str("ArduCopter V4.6.0 (abcdef12)"),
+            ],
+        )
+        .unwrap();
+        let zero = Val::Float(0.0);
+        let mut mah = 0.0;
+        for i in 0..24_000u64 {
+            let t_us = 1_000_000 + i * 2500;
+            let t = i as f64 / 400.0;
+            let tone = |freq: f64, amp: f64| Val::Float(amp * (2.0 * PI * freq * t).sin());
+            for imu in 0..2u64 {
+                log.add_record(
+                    11,
+                    &[
+                        Val::UInt(t_us),
+                        Val::UInt(imu),
+                        zero,
+                        zero,
+                        zero,
+                        tone(40.0, 0.8),
+                        tone(60.0, 0.4),
+                        Val::Float(-9.81 + 0.2 * (2.0 * PI * 90.0 * t).sin()),
+                        Val::UInt(0),
+                        Val::UInt(0),
+                        Val::Float(35.0),
+                        Val::UInt(1),
+                        Val::UInt(1),
+                        Val::UInt(400),
+                        Val::UInt(400),
+                    ],
+                )
+                .unwrap();
+            }
+            if i % 40 == 0 {
+                // 10 Hz streams.
+                let k = i / 40;
+                for imu in 0..2u64 {
+                    log.add_record(
+                        12,
+                        &[
+                            Val::UInt(t_us),
+                            Val::UInt(imu),
+                            Val::Float(2.0),
+                            Val::Float(3.0),
+                            Val::Float(if k == 300 { vibe_z } else { 4.0 }),
+                            Val::UInt(0),
+                        ],
+                    )
+                    .unwrap();
+                }
+                for core in 0..2u64 {
+                    let ratio = if k == 200 && core == 0 {
+                        ekf_peak
+                    } else {
+                        0.08
+                    };
+                    log.add_record(
+                        13,
+                        &[
+                            Val::UInt(t_us),
+                            Val::UInt(core),
+                            Val::Float(ratio),
+                            Val::Float(0.05),
+                            Val::Float(0.03),
+                            Val::Float(0.12),
+                            zero,
+                            zero,
+                            zero,
+                            zero,
+                            Val::UInt(0),
+                            Val::UInt(0),
+                            Val::UInt(0x1ff),
+                            Val::UInt(0),
+                            Val::Int(0),
+                        ],
+                    )
+                    .unwrap();
+                }
+                let curr = if k < 30 {
+                    0.5
+                } else if k % 100 < 20 {
+                    35.0
+                } else {
+                    15.0
+                };
+                mah += curr * 0.1 / 3.6;
+                let volt = 4.0 * cell_v - 0.024 * curr - 0.0004 * mah;
+                for inst in 0..2u64 {
+                    log.add_record(
+                        14,
+                        &[
+                            Val::UInt(t_us),
+                            Val::UInt(inst),
+                            // The second battery is a decoy that must be ignored.
+                            Val::Float(if inst == 0 { volt } else { 3.0 }),
+                            Val::Float(volt + 0.024 * curr),
+                            Val::Float(curr),
+                            Val::Float(mah),
+                            zero,
+                            Val::Float(30.0),
+                            Val::Float(0.022),
+                            Val::UInt(80),
+                            Val::UInt(1),
+                            Val::UInt(100),
+                        ],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        log.finish()
+    }
+
+    #[test]
+    fn healthy_flight_passes_everything() {
+        let bytes = flight(4.0, 0.08, 4.15);
+        let report = analyze(&bytes, "flight.bin", &HealthOptions::default());
+        assert_eq!(report.schema_version, 1);
+        assert_eq!(report.command, "health");
+        assert!(report.parse.clean);
+        assert_eq!(report.overall, Verdict::Pass, "{report:#?}");
+        assert_eq!(
+            report.verdicts,
+            Verdicts {
+                vibration: Verdict::Pass,
+                ekf: Verdict::Pass,
+                battery: Verdict::Pass
+            }
+        );
+        assert_eq!(report.flight.vehicle, Some("copter"));
+        assert!((report.flight.duration_s.unwrap() - 59.9975).abs() < 1e-6);
+
+        let v = &report.vibration;
+        assert_eq!(v.vibe.len(), 2);
+        assert_eq!(v.vibe[0].samples, 600);
+        assert_eq!(v.max_vibe_ms2, Some(4.0));
+        assert_eq!(v.accel.len(), 2);
+        assert_eq!(v.accel[0].samples, 24_000);
+        assert_eq!(v.accel[0].sample_rate_hz, Some(400.0));
+        let fft = v.fft.as_ref().unwrap();
+        assert_eq!(
+            (fft.source, fft.instance, fft.window_size),
+            ("IMU", 0, 1024)
+        );
+        assert!((fft.axes.x.peaks[0].freq_hz - 40.0).abs() < 0.05);
+        assert!((fft.axes.y.peaks[0].freq_hz - 60.0).abs() < 0.05);
+        assert!((fft.axes.z.peaks[0].freq_hz - 90.0).abs() < 0.05);
+        assert!((fft.axes.x.peaks[0].amp_ms2 - 0.8).abs() < 0.03);
+
+        let e = &report.ekf;
+        assert_eq!(e.source, Some("XKF4"));
+        assert_eq!(e.samples, 600);
+        assert_eq!(e.cores.len(), 2);
+        assert_eq!(e.max_ratio, Some(0.12));
+
+        let b = &report.battery;
+        assert_eq!(
+            (b.source, b.instance, b.cells),
+            (Some("BAT"), Some(0), Some(4))
+        );
+        assert_eq!(b.samples, 600);
+        let ir = b.ir.as_ref().unwrap();
+        assert!((ir.estimated_mohm.unwrap() - 24.0).abs() < 1.0, "{ir:?}");
+        assert_eq!(ir.logged_res_mohm, Some(22.0));
+        assert!(b.voltage.as_ref().unwrap().max_v > 16.5);
+    }
+
+    #[test]
+    fn each_subsystem_can_fail_on_its_own() {
+        let options = HealthOptions::default();
+        let report = analyze(&flight(75.0, 0.08, 4.15), "f.bin", &options);
+        assert_eq!(report.verdicts.vibration, Verdict::Fail);
+        assert_eq!(report.verdicts.ekf, Verdict::Pass);
+        assert_eq!(report.verdicts.battery, Verdict::Pass);
+        assert_eq!(report.overall, Verdict::Fail);
+
+        let report = analyze(&flight(4.0, 0.7, 4.15), "f.bin", &options);
+        assert_eq!(report.verdicts.vibration, Verdict::Pass);
+        assert_eq!(report.verdicts.ekf, Verdict::Warn);
+        assert_eq!(report.overall, Verdict::Warn);
+        assert!(report.ekf.reasons[0].contains("velocity (SV)"));
+
+        // 3.4 V per cell at rest: below the LiPo failure limit under load,
+        // fine for Li-ion.
+        let low = flight(4.0, 0.08, 3.4);
+        let report = analyze(
+            &low,
+            "f.bin",
+            &HealthOptions {
+                cells: Some(4),
+                ..options
+            },
+        );
+        assert_eq!(report.verdicts.battery, Verdict::Fail);
+        assert_eq!(report.overall, Verdict::Fail);
+        let liion = HealthOptions {
+            profile: BatteryProfile::by_name("liion").unwrap(),
+            cells: Some(4),
+        };
+        let report = analyze(&low, "f.bin", &liion);
+        assert_eq!(
+            report.verdicts.battery,
+            Verdict::Pass,
+            "{:?}",
+            report.battery.reasons
+        );
+        assert_eq!(report.battery.profile, "liion");
+    }
+
+    #[test]
+    fn empty_log_has_no_data_everywhere() {
+        let report = analyze(&[], "empty.bin", &HealthOptions::default());
+        assert_eq!(report.overall, Verdict::NoData);
+        assert_eq!(report.verdicts.vibration, Verdict::NoData);
+        assert_eq!(report.verdicts.ekf, Verdict::NoData);
+        assert_eq!(report.verdicts.battery, Verdict::NoData);
+        let text = render_text(&report);
+        assert!(text.contains("Overall:   NO_DATA"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["overall"], "no_data");
+        assert_eq!(json["battery"]["voltage"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn legacy_layouts_are_understood() {
+        let mut log = LogBuilder::new();
+        // VIBE with three clip counters, IMU/IMU2 as separate messages,
+        // NKF4 without a core column, CURR with integer centivolts.
+        log.add_format(
+            20,
+            "VIBE",
+            "QfffIII",
+            "TimeUS,VibeX,VibeY,VibeZ,Clip0,Clip1,Clip2",
+        )
+        .unwrap();
+        log.add_format(21, "IMU", "Qffffff", "TimeUS,GyrX,GyrY,GyrZ,AccX,AccY,AccZ")
+            .unwrap();
+        log.add_format(
+            22,
+            "IMU2",
+            "Qffffff",
+            "TimeUS,GyrX,GyrY,GyrZ,AccX,AccY,AccZ",
+        )
+        .unwrap();
+        log.add_format(
+            23,
+            "NKF4",
+            "QcccccfbbHBIHb",
+            "TimeUS,SV,SP,SH,SM,SVT,errRP,OFN,OFE,FS,TS,SS,GPS,PI",
+        )
+        .unwrap();
+        log.add_format(
+            24,
+            "CURR",
+            "IhIhhhf",
+            "TimeMS,ThrOut,ThrInt,Volt,Curr,Vcc,CurrTot",
+        )
+        .unwrap();
+        let zero = Val::Float(0.0);
+        for i in 0..500u64 {
+            let t_us = i * 20_000;
+            log.add_record(
+                20,
+                &[
+                    Val::UInt(t_us),
+                    Val::Float(1.0),
+                    Val::Float(2.0),
+                    Val::Float(3.0),
+                    Val::UInt(5),
+                    Val::UInt(5 + i / 100),
+                    Val::UInt(0),
+                ],
+            )
+            .unwrap();
+            for ty in [21, 22] {
+                log.add_record(
+                    ty,
+                    &[
+                        Val::UInt(t_us),
+                        zero,
+                        zero,
+                        zero,
+                        zero,
+                        zero,
+                        Val::Float(-9.8),
+                    ],
+                )
+                .unwrap();
+            }
+            log.add_record(
+                23,
+                &[
+                    Val::UInt(t_us),
+                    Val::Float(0.2),
+                    Val::Float(0.1),
+                    Val::Float(0.1),
+                    Val::Float(0.3),
+                    zero,
+                    zero,
+                    Val::Int(0),
+                    Val::Int(0),
+                    Val::UInt(0),
+                    Val::UInt(0),
+                    Val::UInt(0xa7),
+                    Val::UInt(0),
+                    Val::Int(0),
+                ],
+            )
+            .unwrap();
+            log.add_record(
+                24,
+                &[
+                    Val::UInt(i * 20),
+                    Val::Int(500),
+                    Val::UInt(0),
+                    Val::Int(1180 - (i as i64 % 50)),
+                    Val::Int(if i % 50 < 10 { 2500 } else { 800 }),
+                    Val::Int(500),
+                    Val::Float(i as f64),
+                ],
+            )
+            .unwrap();
+        }
+        let report = analyze(&log.finish(), "old.bin", &HealthOptions::default());
+        let v = &report.vibration;
+        assert_eq!(v.vibe.len(), 3);
+        assert_eq!(v.vibe[0].clip_count, 0);
+        assert_eq!(v.vibe[1].clip_count, 4);
+        assert_eq!(v.vibe[1].clip_total, 9);
+        assert_eq!(v.clip_count, 4);
+        assert_eq!(v.verdict, Verdict::Warn);
+        let instances: Vec<_> = v.accel.iter().map(|a| (a.source, a.instance)).collect();
+        assert_eq!(instances, [("IMU", 0), ("IMU", 1)]);
+        assert_eq!(v.accel[0].sample_rate_hz, Some(50.0));
+
+        let e = &report.ekf;
+        assert_eq!(e.source, Some("NKF4"));
+        assert_eq!(e.selection, Some("primary_core"));
+        assert_eq!(e.max_ratio, Some(0.3));
+        assert_eq!(e.flags.unwrap().solution_status_last, 0xa7);
+
+        let b = &report.battery;
+        assert_eq!(b.source, Some("CURR"));
+        assert_eq!(b.cells, Some(3));
+        let voltage = b.voltage.as_ref().unwrap();
+        assert_eq!(voltage.max_v, 11.8);
+        assert_eq!(voltage.min_v, 11.31);
+        assert_eq!(b.current.as_ref().unwrap().peak_a, 25.0);
+        assert_eq!(b.consumed_mah, Some(499.0));
+        // Timestamps in milliseconds were converted.
+        assert!((report.flight.duration_s.unwrap() - 9.98).abs() < 1e-9);
+    }
+
+    #[test]
+    fn text_rendering_mentions_the_key_numbers() {
+        let report = analyze(
+            &flight(4.0, 0.08, 4.15),
+            "flight.bin",
+            &HealthOptions::default(),
+        );
+        let text = render_text(&report);
+        for needle in [
+            "Overall:   PASS",
+            "Vibration: PASS",
+            "EKF:       PASS",
+            "Battery:   PASS",
+            "FFT IMU 0: 400.0 Hz sample rate, window 1024 (hann)",
+            "x peaks: 40.0 Hz",
+            "XKF4 (primary_core, 600 samples)",
+            "profile lipo (4 cells, detected)",
+            "resistance dV/dI",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+    }
+}

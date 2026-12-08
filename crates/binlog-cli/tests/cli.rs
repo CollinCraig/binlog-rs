@@ -1,0 +1,721 @@
+//! End-to-end tests: the `binlog` binary on synthetic logs written to disk.
+
+use std::f64::consts::PI;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use binlog_core::synth::{LogBuilder, Val};
+use serde_json::Value;
+
+/// A file in the system temp directory that is removed when dropped.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(name: &str, contents: &[u8]) -> Self {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let unique = format!(
+            "binlog-cli-test-{}-{}-{name}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::write(&path, contents).expect("write temp file");
+        Self(path)
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().expect("temp path is UTF-8")
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn binlog(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_binlog"))
+        .args(args)
+        .output()
+        .expect("run binlog")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).expect("stderr is UTF-8")
+}
+
+fn json(output: &Output) -> Value {
+    assert!(output.status.success(), "stderr: {}", stderr(output));
+    serde_json::from_slice(&output.stdout).expect("stdout is JSON")
+}
+
+fn keys(value: &Value) -> Vec<&str> {
+    value
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// A 20 s, 4S copter flight: 400 Hz IMU with a 50 Hz line on X, 10 Hz
+/// VIBE, XKF4 and BAT, mode changes, events, one error and parameters.
+fn flight_log() -> Vec<u8> {
+    let mut log = LogBuilder::new();
+    log.add_format(10, "MSG", "QZ", "TimeUS,Message").unwrap();
+    log.add_format(11, "PARM", "QNff", "TimeUS,Name,Value,Default")
+        .unwrap();
+    log.add_format(12, "MODE", "QMBB", "TimeUS,Mode,ModeNum,Rsn")
+        .unwrap();
+    log.add_format(13, "EV", "QB", "TimeUS,Id").unwrap();
+    log.add_format(14, "ERR", "QBB", "TimeUS,Subsys,ECode")
+        .unwrap();
+    log.add_format(
+        15,
+        "IMU",
+        "QBffffffIIfBBHH",
+        "TimeUS,I,GyrX,GyrY,GyrZ,AccX,AccY,AccZ,EG,EA,T,GH,AH,GHz,AHz",
+    )
+    .unwrap();
+    log.add_format(16, "VIBE", "QBfffI", "TimeUS,IMU,VibeX,VibeY,VibeZ,Clip")
+        .unwrap();
+    log.add_format(
+        17,
+        "XKF4",
+        "QBcccccfffHBIHb",
+        "TimeUS,C,SV,SP,SH,SM,SVT,errRP,OFN,OFE,FS,TS,SS,GPS,PI",
+    )
+    .unwrap();
+    log.add_format(
+        18,
+        "BAT",
+        "QBfffffcfBBB",
+        "TimeUS,Inst,Volt,VoltR,Curr,CurrTot,EnrgTot,Temp,Res,RemPct,H,SH",
+    )
+    .unwrap();
+
+    let start = 5_000_000u64;
+    log.add_record(
+        10,
+        &[Val::UInt(start), Val::Str("ArduCopter V4.6.0 (abcdef12)")],
+    )
+    .unwrap();
+    for (i, name) in [
+        "BATT_CAPACITY",
+        "LOG_BITMASK",
+        "INS_ACCEL_FILTER",
+        "LOG_BITMASK",
+    ]
+    .iter()
+    .enumerate()
+    {
+        log.add_record(
+            11,
+            &[
+                Val::UInt(start),
+                Val::Str(name),
+                Val::Float(i as f64),
+                Val::Float(0.0),
+            ],
+        )
+        .unwrap();
+    }
+    let zero = Val::Float(0.0);
+    let mut mah = 0.0;
+    for i in 0..8000u64 {
+        let t_us = start + i * 2500;
+        let t = i as f64 / 400.0;
+        match i {
+            0 => {
+                log.add_record(
+                    12,
+                    &[Val::UInt(t_us), Val::UInt(0), Val::UInt(0), Val::UInt(26)],
+                )
+                .unwrap();
+            }
+            400 => {
+                log.add_record(13, &[Val::UInt(t_us), Val::UInt(10)])
+                    .unwrap();
+                log.add_record(
+                    12,
+                    &[Val::UInt(t_us), Val::UInt(5), Val::UInt(5), Val::UInt(1)],
+                )
+                .unwrap();
+            }
+            6000 => {
+                log.add_record(14, &[Val::UInt(t_us), Val::UInt(6), Val::UInt(1)])
+                    .unwrap();
+                log.add_record(
+                    12,
+                    &[Val::UInt(t_us), Val::UInt(9), Val::UInt(9), Val::UInt(4)],
+                )
+                .unwrap();
+            }
+            7900 => {
+                log.add_record(13, &[Val::UInt(t_us), Val::UInt(11)])
+                    .unwrap();
+            }
+            _ => {}
+        }
+        log.add_record(
+            15,
+            &[
+                Val::UInt(t_us),
+                Val::UInt(0),
+                zero,
+                zero,
+                zero,
+                Val::Float(1.2 * (2.0 * PI * 50.0 * t).sin()),
+                Val::Float(0.1),
+                Val::Float(-9.81),
+                Val::UInt(0),
+                Val::UInt(0),
+                Val::Float(40.0),
+                Val::UInt(1),
+                Val::UInt(1),
+                Val::UInt(400),
+                Val::UInt(400),
+            ],
+        )
+        .unwrap();
+        if i % 40 == 0 {
+            let k = i / 40;
+            log.add_record(
+                16,
+                &[
+                    Val::UInt(t_us),
+                    Val::UInt(0),
+                    Val::Float(3.0),
+                    Val::Float(4.0),
+                    Val::Float(8.5),
+                    Val::UInt(0),
+                ],
+            )
+            .unwrap();
+            log.add_record(
+                17,
+                &[
+                    Val::UInt(t_us),
+                    Val::UInt(0),
+                    Val::Float(0.11),
+                    Val::Float(0.06),
+                    Val::Float(0.02),
+                    Val::Float(0.21),
+                    zero,
+                    zero,
+                    zero,
+                    zero,
+                    Val::UInt(0),
+                    Val::UInt(0),
+                    Val::UInt(0x1ff),
+                    Val::UInt(0),
+                    Val::Int(0),
+                ],
+            )
+            .unwrap();
+            let curr = if k < 20 {
+                0.6
+            } else if k % 50 < 10 {
+                32.0
+            } else {
+                14.0
+            };
+            mah += curr * 0.1 / 3.6;
+            let volt = 16.4 - 0.028 * curr - 0.0003 * mah;
+            log.add_record(
+                18,
+                &[
+                    Val::UInt(t_us),
+                    Val::UInt(0),
+                    Val::Float(volt),
+                    Val::Float(volt + 0.028 * curr),
+                    Val::Float(curr),
+                    Val::Float(mah),
+                    zero,
+                    Val::Float(31.5),
+                    Val::Float(0.026),
+                    Val::UInt(90),
+                    Val::UInt(1),
+                    Val::UInt(100),
+                ],
+            )
+            .unwrap();
+        }
+    }
+    log.finish()
+}
+
+#[test]
+fn summary_text_and_json() {
+    let log = TempFile::new("flight.bin", &flight_log());
+    let output = binlog(&["summary", log.path()]);
+    assert!(output.status.success());
+    let text = stdout(&output);
+    for needle in [
+        "ArduCopter V4.6.0 (abcdef12)",
+        "Duration:  19.99",
+        "LOITER",
+        "RC_COMMAND (1)",
+        "BATTERY_FAILSAFE (4)",
+        "FAILSAFE_BATT (6)  code 1 FAILSAFE_OCCURRED",
+        "ARMED (10)",
+        "DISARMED (11)",
+        "4 PARM records, 3 unique names",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+    }
+    assert!(stderr(&output).is_empty());
+
+    let report = json(&binlog(&["summary", log.path(), "--json"]));
+    assert_eq!(
+        keys(&report),
+        [
+            "command",
+            "errors",
+            "events",
+            "file",
+            "firmware",
+            "message_type_count",
+            "messages",
+            "mode_transitions",
+            "parameters",
+            "parse",
+            "schema_version",
+            "time",
+            "tool",
+            "total_records",
+            "vehicle",
+        ]
+    );
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["command"], "summary");
+    assert_eq!(report["tool"]["name"], "binlog");
+    assert_eq!(report["file"]["path"], log.path());
+    assert_eq!(report["file"]["size_bytes"], flight_log().len());
+    assert_eq!(
+        keys(&report["parse"]),
+        [
+            "bytes_parsed",
+            "bytes_total",
+            "clean",
+            "invalid_fmt_count",
+            "records_parsed",
+            "resync_bytes_skipped",
+            "truncated_tail_bytes",
+            "unknown_type_skips",
+        ]
+    );
+    assert_eq!(report["parse"]["clean"], true);
+    assert_eq!(report["total_records"], 10 + 1 + 4 + 3 + 2 + 1 + 8000 + 600);
+    assert_eq!(report["message_type_count"], 10);
+    assert_eq!(report["messages"][0]["name"], "IMU");
+    assert_eq!(report["messages"][0]["count"], 8000);
+    assert_eq!(report["time"]["duration_s"], 19.9975);
+    assert_eq!(report["vehicle"], "copter");
+    assert_eq!(report["mode_transitions"].as_array().unwrap().len(), 3);
+    assert_eq!(report["mode_transitions"][2]["name"], "LAND");
+    assert_eq!(
+        report["mode_transitions"][2]["reason_name"],
+        "BATTERY_FAILSAFE"
+    );
+    assert_eq!(report["errors"][0]["subsystem_name"], "FAILSAFE_BATT");
+    assert_eq!(report["events"][1]["name"], "DISARMED");
+    assert_eq!(report["parameters"]["total"], 4);
+    assert_eq!(report["parameters"]["unique"], 3);
+}
+
+#[test]
+fn health_json_schema_and_chemistry_profiles() {
+    let log = TempFile::new("flight.bin", &flight_log());
+    let lipo = json(&binlog(&[
+        "health",
+        log.path(),
+        "--battery",
+        "lipo",
+        "--json",
+    ]));
+    assert_eq!(
+        keys(&lipo),
+        [
+            "battery",
+            "command",
+            "ekf",
+            "file",
+            "flight",
+            "overall",
+            "parse",
+            "schema_version",
+            "tool",
+            "verdicts",
+            "vibration",
+        ]
+    );
+    assert_eq!(lipo["schema_version"], 1);
+    assert_eq!(lipo["command"], "health");
+    assert_eq!(keys(&lipo["verdicts"]), ["battery", "ekf", "vibration"]);
+    assert_eq!(lipo["overall"], "pass");
+    assert_eq!(lipo["verdicts"]["vibration"], "pass");
+    assert_eq!(lipo["verdicts"]["ekf"], "pass");
+    assert_eq!(lipo["verdicts"]["battery"], "pass");
+    assert_eq!(lipo["flight"]["duration_s"], 19.9975);
+
+    // Vibration and FFT.
+    let vibration = &lipo["vibration"];
+    assert_eq!(vibration["max_vibe_ms2"], 8.5);
+    assert_eq!(vibration["clip_count"], 0);
+    assert_eq!(vibration["vibe"][0]["samples"], 200);
+    assert_eq!(vibration["accel"][0]["samples"], 8000);
+    let fft = &vibration["fft"];
+    assert_eq!(fft["source"], "IMU");
+    assert_eq!(fft["sample_rate_hz"], 400.0);
+    assert_eq!(fft["window_size"], 1024);
+    assert_eq!(fft["window"], "hann");
+    assert_eq!(fft["method"], "welch");
+    let peak = &fft["axes"]["x"]["peaks"][0];
+    assert_eq!(peak["freq_hz"], 50.0);
+    assert!((peak["amp_ms2"].as_f64().unwrap() - 1.2).abs() < 0.01);
+    assert!(peak["psd"].as_f64().unwrap() > 1.0);
+    assert_eq!(fft["dominant"]["axis"], "x");
+    assert_eq!(fft["bands"].as_array().unwrap().len(), 5);
+
+    // Estimator.
+    let ekf = &lipo["ekf"];
+    assert_eq!(ekf["source"], "XKF4");
+    assert_eq!(ekf["max_ratio"], 0.21);
+    assert_eq!(ekf["ratios"]["sv"]["peak"], 0.11);
+    assert_eq!(ekf["ratios"]["sm"]["p95"], 0.21);
+    assert_eq!(ekf["flags"]["fault_status_or"], 0);
+    assert_eq!(ekf["flags"]["solution_status_last"], 0x1ff);
+
+    // Battery, LiPo limits.
+    let battery = &lipo["battery"];
+    assert_eq!(battery["profile"], "lipo");
+    assert_eq!(battery["chemistry"], "lipo");
+    assert_eq!(battery["cells"], 4);
+    assert_eq!(battery["cells_source"], "detected");
+    assert_eq!(battery["source"], "BAT");
+    assert!((battery["ir"]["estimated_mohm"].as_f64().unwrap() - 28.0).abs() < 1.5);
+    assert_eq!(battery["ir"]["logged_res_mohm"], 26.0);
+    assert_eq!(battery["current"]["peak_a"], 32.0);
+    let limits = &battery["thresholds"];
+    assert_eq!(limits["min_cell_v"]["warn"], 3.5);
+    assert_eq!(limits["min_cell_v"]["fail"], 3.3);
+    assert_eq!(limits["pack_ir_mohm"]["warn"], 36.0);
+    assert_eq!(limits["pack_ir_mohm"]["fail"], 64.0);
+    assert_eq!(limits["sag_v"]["warn"], 1.2);
+    assert_eq!(limits["sag_v"]["fail"], 2.0);
+    assert_eq!(limits["cell_nominal_v"], 3.7);
+
+    // The same flight under the Li-ion profile: other limits, same data.
+    let liion = json(&binlog(&[
+        "health",
+        log.path(),
+        "--battery",
+        "liion",
+        "--json",
+    ]));
+    let limits = &liion["battery"]["thresholds"];
+    assert_eq!(liion["battery"]["chemistry"], "liion");
+    assert_eq!(limits["min_cell_v"]["warn"], 3.0);
+    assert_eq!(limits["min_cell_v"]["fail"], 2.75);
+    assert_eq!(limits["pack_ir_mohm"]["warn"], 124.0);
+    assert_eq!(limits["pack_ir_mohm"]["fail"], 184.0);
+    assert_eq!(limits["sag_v"]["warn"], 2.2);
+    assert_eq!(limits["sag_v"]["fail"], 3.2);
+    assert_eq!(limits["cell_nominal_v"], 3.6);
+    assert_eq!(liion["battery"]["ir"], lipo["battery"]["ir"]);
+    assert_eq!(liion["vibration"], lipo["vibration"]);
+
+    // Named 4S profiles fix the cell count; --cells overrides everything.
+    let named = json(&binlog(&[
+        "health",
+        log.path(),
+        "--battery",
+        "liion-4s-21700",
+        "--json",
+    ]));
+    assert_eq!(named["battery"]["cells_source"], "profile");
+    assert_eq!(named["battery"]["profile"], "liion-4s-21700");
+    let forced = json(&binlog(&[
+        "health",
+        log.path(),
+        "--battery=lipo-4s",
+        "--cells=5",
+        "--json",
+    ]));
+    assert_eq!(forced["battery"]["cells"], 5);
+    assert_eq!(forced["battery"]["cells_source"], "override");
+    assert_eq!(
+        forced["battery"]["thresholds"]["pack_ir_mohm"]["warn"],
+        44.0
+    );
+    // 16.4 V over five cells is 3.28 V per cell at rest: a LiPo failure.
+    assert_eq!(forced["verdicts"]["battery"], "fail");
+    assert_eq!(forced["overall"], "fail");
+}
+
+#[test]
+fn health_text() {
+    let log = TempFile::new("flight.bin", &flight_log());
+    let output = binlog(&["health", log.path()]);
+    assert!(output.status.success());
+    let text = stdout(&output);
+    for needle in [
+        "Overall:   PASS",
+        "Vibration: PASS",
+        "EKF:       PASS",
+        "Battery:   PASS",
+        "x peaks: 50.0 Hz",
+        "profile lipo (4 cells, detected)",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn export_csv_and_jsonl() {
+    let log = TempFile::new("flight.bin", &flight_log());
+
+    let output = binlog(&["export", log.path(), "--type", "BAT", "--format", "csv"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 201);
+    assert_eq!(
+        lines[0],
+        "TimeUS,Inst,Volt,VoltR,Curr,CurrTot,EnrgTot,Temp,Res,RemPct,H,SH"
+    );
+    assert_eq!(
+        lines[1],
+        "5000000,0,16.383196,16.399996,0.6,0.016666668,0,31.5,0.026,90,1,100"
+    );
+    assert!(lines.iter().all(|line| line.split(',').count() == 12));
+
+    let output = binlog(&["export", log.path(), "--type", "BAT", "--format", "jsonl"]);
+    assert!(output.status.success());
+    let text = stdout(&output);
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 200);
+    assert_eq!(rows[0]["type"], "BAT");
+    assert_eq!(rows[0]["TimeUS"], 5_000_000);
+    assert_eq!(rows[0]["Temp"], 31.5);
+    assert!((rows[0]["Volt"].as_f64().unwrap() - 16.3832).abs() < 1e-4);
+    assert_eq!(rows[199]["TimeUS"], 5_000_000 + 199 * 100_000);
+
+    // Several types in one JSON Lines stream, in log order.
+    let output = binlog(&[
+        "export",
+        log.path(),
+        "--type",
+        "MODE,EV,ERR",
+        "--format",
+        "jsonl",
+    ]);
+    assert!(output.status.success());
+    let text = stdout(&output);
+    let kinds: Vec<String> = text
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(kinds, ["MODE", "EV", "MODE", "ERR", "MODE", "EV"]);
+}
+
+#[test]
+fn export_to_a_file() {
+    let log = TempFile::new("flight.bin", &flight_log());
+    let out = TempFile::new("vibe.csv", b"");
+    let output = binlog(&[
+        "export",
+        log.path(),
+        "--type",
+        "VIBE",
+        "--format",
+        "csv",
+        "--output",
+        out.path(),
+    ]);
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(stderr(&output).contains("wrote 200 records"));
+    let text = std::fs::read_to_string(out.path()).unwrap();
+    assert_eq!(text.lines().count(), 201);
+    assert_eq!(
+        text.lines().next(),
+        Some("TimeUS,IMU,VibeX,VibeY,VibeZ,Clip")
+    );
+    assert_eq!(text.lines().nth(1), Some("5000000,0,3,4,8.5,0"));
+}
+
+#[test]
+fn export_errors_are_clear() {
+    let log = TempFile::new("flight.bin", &flight_log());
+    let output = binlog(&[
+        "export",
+        log.path(),
+        "--type",
+        "BAT,VIBE",
+        "--format",
+        "csv",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(stderr(&output).contains("CSV export takes exactly one message type (2 given)"));
+
+    let output = binlog(&["export", log.path(), "--type", "NOPE", "--format", "jsonl"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    assert!(stderr(&output).contains("warning: no NOPE records"));
+
+    let output = binlog(&["export", log.path(), "--format", "csv"]);
+    assert_eq!(output.status.code(), Some(2));
+    let output = binlog(&["export", log.path(), "--type", "BAT", "--format", "parquet"]);
+    assert_eq!(output.status.code(), Some(2));
+    let output = binlog(&[
+        "export",
+        log.path(),
+        "--type",
+        "BAT",
+        "--format",
+        "csv",
+        "--output",
+        "/nonexistent-dir-for-binlog-test/out.csv",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("cannot create"));
+}
+
+#[test]
+fn usage_errors_and_missing_files() {
+    let output = binlog(&[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("USAGE:"));
+
+    let output = binlog(&["--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stdout(&output).contains("binlog summary <file.bin> [--json]"));
+
+    let output = binlog(&["--version"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout(&output),
+        format!("binlog {}\n", env!("CARGO_PKG_VERSION"))
+    );
+
+    let output = binlog(&["summary", "/nonexistent-dir-for-binlog-test/flight.bin"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("cannot read"));
+
+    let log = TempFile::new("flight.bin", &flight_log());
+    let output = binlog(&["health", log.path(), "--battery", "nicd"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("unknown battery profile 'nicd'"));
+    let output = binlog(&["health", log.path(), "--cells", "0"]);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn crash_logs_are_reported_not_fatal() {
+    let clean = flight_log();
+    // Power loss: the file stops in the middle of a record. Then a burst of
+    // garbage in the middle, as a failing card would leave.
+    let mut damaged = clean[..clean.len() - 11].to_vec();
+    let at = damaged.len() / 2;
+    damaged.splice(
+        at..at,
+        [0xa3u8, 0x95, 0xee, 0x00, 0xff, 0x13, 0x37].repeat(40),
+    );
+    let log = TempFile::new("crash.bin", &damaged);
+
+    let report = json(&binlog(&["summary", log.path(), "--json"]));
+    let parse = &report["parse"];
+    assert_eq!(parse["clean"], false);
+    assert!(parse["truncated_tail_bytes"].as_u64().unwrap() > 0);
+    assert!(parse["resync_bytes_skipped"].as_u64().unwrap() >= 280);
+    // Some of the 40 bogus markers are swallowed by the record they landed in.
+    assert!(parse["unknown_type_skips"].as_u64().unwrap() >= 25);
+    let total = parse["bytes_parsed"].as_u64().unwrap()
+        + parse["resync_bytes_skipped"].as_u64().unwrap()
+        + parse["truncated_tail_bytes"].as_u64().unwrap();
+    assert_eq!(total, damaged.len() as u64);
+    // At most the record under the garbage and the cut-off one are lost.
+    let records = report["total_records"].as_u64().unwrap();
+    assert!((8619..=8621).contains(&records), "{records}");
+
+    let health = json(&binlog(&["health", log.path(), "--json"]));
+    assert_eq!(health["overall"], "pass");
+    assert_eq!(health["parse"]["clean"], false);
+    assert!(stdout(&binlog(&["summary", log.path()])).contains("damaged"));
+
+    let output = binlog(&["export", log.path(), "--type", "BAT", "--format", "csv"]);
+    assert!(output.status.success());
+    assert!(stdout(&output).lines().count() >= 200);
+}
+
+#[test]
+fn garbage_and_empty_files_never_panic() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = vec![0u8; 200_000];
+    for byte in random.iter_mut() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        *byte = (seed >> 24) as u8;
+    }
+    // Make sure there are sync markers in it, including FMT headers.
+    for at in (0..random.len() - 3).step_by(997) {
+        random[at] = 0xa3;
+        random[at + 1] = 0x95;
+        if at % 2 == 0 {
+            random[at + 2] = 0x80;
+        }
+    }
+    for (name, contents) in [("random.bin", random.as_slice()), ("empty.bin", &[][..])] {
+        let log = TempFile::new(name, contents);
+        for args in [
+            vec!["summary", log.path(), "--json"],
+            vec!["summary", log.path()],
+            vec!["health", log.path(), "--json"],
+            vec!["health", log.path()],
+            vec!["export", log.path(), "--type", "IMU", "--format", "csv"],
+            vec![
+                "export",
+                log.path(),
+                "--type",
+                "IMU,BAT",
+                "--format",
+                "jsonl",
+            ],
+        ] {
+            let output = binlog(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{args:?}: {}",
+                stderr(&output)
+            );
+            assert!(!stderr(&output).contains("panicked"), "{args:?}");
+        }
+        let report = json(&binlog(&["summary", log.path(), "--json"]));
+        let parse = &report["parse"];
+        let total = parse["bytes_parsed"].as_u64().unwrap()
+            + parse["resync_bytes_skipped"].as_u64().unwrap()
+            + parse["truncated_tail_bytes"].as_u64().unwrap();
+        assert_eq!(total, contents.len() as u64);
+        let health = json(&binlog(&["health", log.path(), "--json"]));
+        assert!(["no_data", "pass", "warn", "fail"].contains(&health["overall"].as_str().unwrap()));
+    }
+}

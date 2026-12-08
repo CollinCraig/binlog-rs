@@ -1,0 +1,476 @@
+//! Estimator health from `XKF4` (EKF3) or `NKF4` (EKF2): innovation test
+//! ratios, fault and solution status flags, lane switches.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+use crate::common::{percentile, round_to, Limit, Verdict};
+
+/// Innovation test ratio. 1.0 is the point where the EKF rejects the
+/// measurement; 0.5 is where ground stations turn the indicator amber.
+pub const INNOVATION_LIMIT: Limit = Limit::new(0.5, 1.0);
+/// Changes of the primary EKF core during the log.
+pub const LANE_SWITCH_LIMIT: Limit = Limit::new(1.0, 3.0);
+/// Fault status bits that mean the filter state itself is invalid
+/// (quaternion or velocity is NaN).
+pub const FAULT_FAIL_MASK: u64 = 0x03;
+/// Fault status bits for badly conditioned fusion steps (magnetometer X, Y,
+/// Z, airspeed, sideslip). Bit 7 ("filter not initialised") is expected at
+/// start-up and is reported but not graded.
+pub const FAULT_WARN_MASK: u64 = 0x7c;
+
+/// The EKF generation a log's innovations came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EkfFamily {
+    /// EKF2, `NKF4` records.
+    Nkf,
+    /// EKF3, `XKF4` records. Preferred when both are logged.
+    Xkf,
+}
+
+impl EkfFamily {
+    /// The message name the samples come from.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Nkf => "NKF4",
+            Self::Xkf => "XKF4",
+        }
+    }
+}
+
+/// One `XKF4`/`NKF4` record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EkfSample {
+    /// Timestamp in microseconds.
+    pub t_us: u64,
+    /// Velocity innovation test ratio (`SV`).
+    pub sv: f64,
+    /// Position innovation test ratio (`SP`).
+    pub sp: f64,
+    /// Height innovation test ratio (`SH`).
+    pub sh: f64,
+    /// Magnetometer innovation test ratio (`SM`).
+    pub sm: f64,
+    /// Filter fault status bits (`FS`).
+    pub fs: u64,
+    /// Timeout status bits (`TS`).
+    pub ts: u64,
+    /// Solution status bits (`SS`).
+    pub ss: u64,
+    /// Index of the primary core (`PI`), if logged.
+    pub pi: Option<i64>,
+}
+
+/// Samples per EKF core.
+pub type EkfCores = BTreeMap<u8, Vec<EkfSample>>;
+
+/// Statistics of one innovation test ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct RatioStats {
+    /// Highest value.
+    pub peak: f64,
+    /// 95th percentile (linear interpolation).
+    pub p95: f64,
+    /// Mean value.
+    pub mean: f64,
+    /// Seconds since boot at the highest value.
+    pub t_peak_s: f64,
+}
+
+/// The four innovation test ratios.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Ratios {
+    /// Velocity (`SV`).
+    pub sv: RatioStats,
+    /// Position (`SP`).
+    pub sp: RatioStats,
+    /// Height (`SH`).
+    pub sh: RatioStats,
+    /// Magnetometer (`SM`).
+    pub sm: RatioStats,
+}
+
+/// Status flags over a set of samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StatusFlags {
+    /// Bitwise OR of every `FS` value: any fault that ever occurred.
+    pub fault_status_or: u64,
+    /// Samples with a non-zero `FS`.
+    pub fault_samples: u64,
+    /// Bitwise OR of every `TS` value: any timeout that ever occurred.
+    pub timeout_status_or: u64,
+    /// Last `SS` value.
+    pub solution_status_last: u64,
+    /// Bitwise AND of every `SS` value: flags that were always set.
+    pub solution_status_and: u64,
+    /// Bitwise OR of every `SS` value: flags that were ever set.
+    pub solution_status_or: u64,
+}
+
+/// Figures of one EKF core.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CoreReport {
+    /// Core index (`C`).
+    pub core: u8,
+    /// Number of records.
+    pub samples: usize,
+    /// Innovation test ratios.
+    pub ratios: Ratios,
+    /// Status flags.
+    pub flags: StatusFlags,
+}
+
+/// Limits used to grade the estimator.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct EkfThresholds {
+    /// Innovation test ratio (peak).
+    pub innovation_ratio: Limit,
+    /// Primary core changes.
+    pub lane_switches: Limit,
+    /// `FS` bits that fail the check.
+    pub fault_fail_mask: u64,
+    /// `FS` bits that draw a warning.
+    pub fault_warn_mask: u64,
+}
+
+/// The estimator section of the health report.
+#[derive(Debug, Clone, Serialize)]
+pub struct EkfReport {
+    /// Worst verdict of the graded metrics.
+    pub verdict: Verdict,
+    /// What drew a warning or a failure, or why there is no data.
+    pub reasons: Vec<String>,
+    /// Message the samples came from: `"XKF4"` or `"NKF4"`.
+    pub source: Option<&'static str>,
+    /// Records of the primary core that were graded.
+    pub samples: usize,
+    /// How the graded samples were chosen: `"primary_core"` (records where
+    /// the core equals `PI`) or `"first_core"`.
+    pub selection: Option<&'static str>,
+    /// Highest innovation test ratio of the graded samples.
+    pub max_ratio: Option<f64>,
+    /// Innovation test ratios of the graded samples.
+    pub ratios: Option<Ratios>,
+    /// Status flags of the graded samples.
+    pub flags: Option<StatusFlags>,
+    /// Changes of the primary core.
+    pub lane_switches: u64,
+    /// Figures per core.
+    pub cores: Vec<CoreReport>,
+    /// Limits used for grading.
+    pub thresholds: EkfThresholds,
+}
+
+fn ratio_stats(samples: &[EkfSample], pick: impl Fn(&EkfSample) -> f64) -> RatioStats {
+    let mut values: Vec<f64> = Vec::with_capacity(samples.len());
+    let mut peak = f64::NEG_INFINITY;
+    let mut t_peak = 0u64;
+    let mut sum = 0.0;
+    for sample in samples {
+        let v = pick(sample);
+        if !v.is_finite() {
+            continue;
+        }
+        if v > peak {
+            peak = v;
+            t_peak = sample.t_us;
+        }
+        sum += v;
+        values.push(v);
+    }
+    if values.is_empty() {
+        return RatioStats {
+            peak: 0.0,
+            p95: 0.0,
+            mean: 0.0,
+            t_peak_s: 0.0,
+        };
+    }
+    let mean = sum / values.len() as f64;
+    RatioStats {
+        peak: round_to(peak, 4),
+        p95: round_to(percentile(&mut values, 95.0).unwrap_or(peak), 4),
+        mean: round_to(mean, 4),
+        t_peak_s: round_to(t_peak as f64 / 1e6, 3),
+    }
+}
+
+fn ratios(samples: &[EkfSample]) -> Ratios {
+    Ratios {
+        sv: ratio_stats(samples, |s| s.sv),
+        sp: ratio_stats(samples, |s| s.sp),
+        sh: ratio_stats(samples, |s| s.sh),
+        sm: ratio_stats(samples, |s| s.sm),
+    }
+}
+
+fn flags(samples: &[EkfSample]) -> StatusFlags {
+    let mut out = StatusFlags {
+        fault_status_or: 0,
+        fault_samples: 0,
+        timeout_status_or: 0,
+        solution_status_last: 0,
+        solution_status_and: u64::MAX,
+        solution_status_or: 0,
+    };
+    for sample in samples {
+        out.fault_status_or |= sample.fs;
+        out.fault_samples += u64::from(sample.fs != 0);
+        out.timeout_status_or |= sample.ts;
+        out.solution_status_last = sample.ss;
+        out.solution_status_and &= sample.ss;
+        out.solution_status_or |= sample.ss;
+    }
+    if samples.is_empty() {
+        out.solution_status_and = 0;
+    }
+    out
+}
+
+/// Builds the estimator section from the collected samples.
+pub fn analyze(family: Option<EkfFamily>, cores: &EkfCores) -> EkfReport {
+    let thresholds = EkfThresholds {
+        innovation_ratio: INNOVATION_LIMIT,
+        lane_switches: LANE_SWITCH_LIMIT,
+        fault_fail_mask: FAULT_FAIL_MASK,
+        fault_warn_mask: FAULT_WARN_MASK,
+    };
+    let total: usize = cores.values().map(Vec::len).sum();
+    let Some(family) = family.filter(|_| total > 0) else {
+        return EkfReport {
+            verdict: Verdict::NoData,
+            reasons: vec![String::from("no XKF4 or NKF4 records in the log")],
+            source: None,
+            samples: 0,
+            selection: None,
+            max_ratio: None,
+            ratios: None,
+            flags: None,
+            lane_switches: 0,
+            cores: Vec::new(),
+            thresholds,
+        };
+    };
+
+    let core_reports: Vec<CoreReport> = cores
+        .iter()
+        .filter(|(_, samples)| !samples.is_empty())
+        .map(|(&core, samples)| CoreReport {
+            core,
+            samples: samples.len(),
+            ratios: ratios(samples),
+            flags: flags(samples),
+        })
+        .collect();
+
+    // Grade the records written by whichever core was primary at the time.
+    let mut primary: Vec<EkfSample> = cores
+        .iter()
+        .flat_map(|(&core, samples)| {
+            samples
+                .iter()
+                .filter(move |s| s.pi == Some(i64::from(core)))
+                .copied()
+        })
+        .collect();
+    let selection = if primary.is_empty() {
+        primary = cores
+            .values()
+            .find(|samples| !samples.is_empty())
+            .cloned()
+            .unwrap_or_default();
+        "first_core"
+    } else {
+        primary.sort_by_key(|s| s.t_us);
+        "primary_core"
+    };
+    let lane_switches = primary
+        .windows(2)
+        .filter(|w| w[0].pi.is_some() && w[1].pi.is_some() && w[0].pi != w[1].pi)
+        .count() as u64;
+
+    let graded = ratios(&primary);
+    let graded_flags = flags(&primary);
+    let named = [
+        ("velocity (SV)", graded.sv),
+        ("position (SP)", graded.sp),
+        ("height (SH)", graded.sh),
+        ("magnetometer (SM)", graded.sm),
+    ];
+    let max_ratio = named.iter().map(|(_, r)| r.peak).fold(0.0, f64::max);
+
+    let mut verdict = Verdict::Pass;
+    let mut reasons = Vec::new();
+    for (label, stats) in named {
+        let v = INNOVATION_LIMIT.grade_high(stats.peak);
+        if v > Verdict::Pass {
+            reasons.push(format!(
+                "{label} innovation ratio peaked at {:.2} at {:.1} s (warn at {}, fail at {})",
+                stats.peak, stats.t_peak_s, INNOVATION_LIMIT.warn, INNOVATION_LIMIT.fail
+            ));
+        }
+        verdict = verdict.max(v);
+    }
+    let faults = graded_flags.fault_status_or;
+    if faults & FAULT_FAIL_MASK != 0 {
+        reasons.push(format!(
+            "filter fault status 0x{faults:02x}: the filter state was invalid"
+        ));
+        verdict = verdict.max(Verdict::Fail);
+    } else if faults & FAULT_WARN_MASK != 0 {
+        reasons.push(format!(
+            "filter fault status 0x{faults:02x}: badly conditioned fusion"
+        ));
+        verdict = verdict.max(Verdict::Warn);
+    }
+    let v = LANE_SWITCH_LIMIT.grade_high(lane_switches as f64);
+    if v > Verdict::Pass {
+        reasons.push(format!(
+            "{lane_switches} primary core changes (warn at {}, fail at {})",
+            LANE_SWITCH_LIMIT.warn, LANE_SWITCH_LIMIT.fail
+        ));
+    }
+    verdict = verdict.max(v);
+
+    EkfReport {
+        verdict,
+        reasons,
+        source: Some(family.message()),
+        samples: primary.len(),
+        selection: Some(selection),
+        max_ratio: Some(round_to(max_ratio, 4)),
+        ratios: Some(graded),
+        flags: Some(graded_flags),
+        lane_switches,
+        cores: core_reports,
+        thresholds,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(t: u64, ratio: f64, pi: Option<i64>) -> EkfSample {
+        EkfSample {
+            t_us: t * 100_000,
+            sv: ratio,
+            sp: ratio * 0.5,
+            sh: ratio * 0.25,
+            sm: ratio * 0.1,
+            fs: 0,
+            ts: 0,
+            ss: 0x1ff,
+            pi,
+        }
+    }
+
+    fn cores(per_core: &[(u8, Vec<EkfSample>)]) -> EkfCores {
+        per_core.iter().cloned().collect()
+    }
+
+    #[test]
+    fn no_data() {
+        let report = analyze(None, &EkfCores::new());
+        assert_eq!(report.verdict, Verdict::NoData);
+        assert_eq!(report.source, None);
+        let report = analyze(Some(EkfFamily::Xkf), &EkfCores::new());
+        assert_eq!(report.verdict, Verdict::NoData);
+    }
+
+    #[test]
+    fn healthy_filter_passes_with_p95_and_peak() {
+        // Ratios 0.00, 0.01, ..., 0.40 on the primary core.
+        let primary: Vec<_> = (0..=40)
+            .map(|i| sample(i, i as f64 * 0.01, Some(0)))
+            .collect();
+        let other: Vec<_> = (0..=40).map(|i| sample(i, 0.9, Some(0))).collect();
+        let report = analyze(Some(EkfFamily::Xkf), &cores(&[(0, primary), (1, other)]));
+        assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.reasons);
+        assert_eq!(report.source, Some("XKF4"));
+        assert_eq!(report.selection, Some("primary_core"));
+        assert_eq!(report.samples, 41);
+        assert_eq!(report.max_ratio, Some(0.4));
+        let r = report.ratios.unwrap();
+        // numpy.percentile(arange(41) / 100, 95) == 0.38
+        assert_eq!((r.sv.peak, r.sv.p95, r.sv.mean), (0.4, 0.38, 0.2));
+        assert_eq!((r.sp.peak, r.sp.p95), (0.2, 0.19));
+        assert_eq!((r.sh.peak, r.sm.peak), (0.1, 0.04));
+        assert_eq!(r.sv.t_peak_s, 4.0);
+        let f = report.flags.unwrap();
+        assert_eq!(f.fault_status_or, 0);
+        assert_eq!(
+            (f.solution_status_last, f.solution_status_and),
+            (0x1ff, 0x1ff)
+        );
+        // The other core is reported but not graded.
+        assert_eq!(report.cores.len(), 2);
+        assert_eq!(report.cores[1].ratios.sv.peak, 0.9);
+        assert_eq!(report.lane_switches, 0);
+    }
+
+    #[test]
+    fn innovation_limits() {
+        let run = |ratio: f64| {
+            let mut samples: Vec<_> = (0..50).map(|i| sample(i, 0.1, Some(0))).collect();
+            samples[25].sm = ratio;
+            analyze(Some(EkfFamily::Xkf), &cores(&[(0, samples)]))
+        };
+        assert_eq!(run(0.49).verdict, Verdict::Pass);
+        let report = run(0.5);
+        assert_eq!(report.verdict, Verdict::Warn);
+        assert!(report.reasons[0].contains("magnetometer (SM)"));
+        assert!(report.reasons[0].contains("2.5 s"));
+        assert_eq!(run(0.99).verdict, Verdict::Warn);
+        assert_eq!(run(1.0).verdict, Verdict::Fail);
+        assert_eq!(run(3.7).max_ratio, Some(3.7));
+    }
+
+    #[test]
+    fn fault_bits() {
+        let run = |fs: u64| {
+            let mut samples: Vec<_> = (0..20).map(|i| sample(i, 0.1, Some(0))).collect();
+            samples[3].fs = fs;
+            samples[4].fs = fs;
+            analyze(Some(EkfFamily::Xkf), &cores(&[(0, samples)]))
+        };
+        // Bit 7, "not initialised", is reported but not graded.
+        let report = run(0x80);
+        assert_eq!(report.verdict, Verdict::Pass);
+        let f = report.flags.unwrap();
+        assert_eq!((f.fault_status_or, f.fault_samples), (0x80, 2));
+        // Badly conditioned magnetometer fusion warns.
+        let report = run(0x04);
+        assert_eq!(report.verdict, Verdict::Warn);
+        assert!(report.reasons[0].contains("0x04"));
+        // NaN states fail.
+        assert_eq!(run(0x01).verdict, Verdict::Fail);
+        assert_eq!(run(0x02).verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn lane_switches_follow_the_primary_core() {
+        // Core 0 is primary for the first half, core 1 for the second.
+        let pi = |i: u64| Some(if i < 10 { 0 } else { 1 });
+        let core0: Vec<_> = (0..20).map(|i| sample(i, 0.1, pi(i))).collect();
+        let core1: Vec<_> = (0..20).map(|i| sample(i, 0.3, pi(i))).collect();
+        let report = analyze(Some(EkfFamily::Xkf), &cores(&[(0, core0), (1, core1)]));
+        assert_eq!(report.lane_switches, 1);
+        assert_eq!(report.verdict, Verdict::Warn);
+        assert_eq!(report.samples, 20);
+        // Graded: ten samples at 0.1 from core 0, then ten at 0.3 from core 1.
+        assert_eq!(report.ratios.unwrap().sv.peak, 0.3);
+        assert!(report.reasons[0].contains("1 primary core changes"));
+    }
+
+    #[test]
+    fn logs_without_a_primary_index_use_the_first_core() {
+        let samples: Vec<_> = (0..10).map(|i| sample(i, 0.2, None)).collect();
+        let report = analyze(Some(EkfFamily::Nkf), &cores(&[(0, samples)]));
+        assert_eq!(report.source, Some("NKF4"));
+        assert_eq!(report.selection, Some("first_core"));
+        assert_eq!(report.samples, 10);
+        assert_eq!(report.verdict, Verdict::Pass);
+    }
+}

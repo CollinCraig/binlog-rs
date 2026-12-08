@@ -1,0 +1,1176 @@
+//! Battery health: internal resistance from dV/dI, voltage sag, loaded cell
+//! voltage and charge used.
+//!
+//! The chemistry profiles, limits and estimators follow the
+//! `flight-time-machine` scorecard so that both tools grade a pack the same
+//! way.
+
+use serde::Serialize;
+
+use crate::common::{median, percentile, round_opt, round_to, Limit, Verdict};
+
+/// Below this spread of current (97.5th minus 2.5th percentile, in A) the
+/// resistance estimate is not trustworthy and is not reported.
+pub const MIN_CURRENT_SPAN_A: f64 = 3.0;
+
+/// Cell chemistry of a battery profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Chemistry {
+    /// Lithium polymer pouch cells.
+    Lipo,
+    /// Lithium ion cylindrical cells (21700 class).
+    Liion,
+}
+
+/// A battery chemistry profile with its limits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatteryProfile {
+    /// Profile name as given to `--battery`.
+    pub name: &'static str,
+    /// Cell chemistry.
+    pub chemistry: Chemistry,
+    /// Cell count fixed by the profile, or `None` to detect it.
+    pub cells: Option<u32>,
+    /// Voltage of a full cell.
+    pub cell_full_v: f64,
+    /// Nominal cell voltage.
+    pub cell_nominal_v: f64,
+    /// Lowest loaded cell voltage before a warning.
+    pub cell_warn_v: f64,
+    /// Loaded cell voltage that fails the check.
+    pub cell_fail_v: f64,
+    /// Internal resistance per cell that draws a warning, in milliohm.
+    pub ir_warn_mohm_per_cell: f64,
+    /// Internal resistance per cell that fails the check, in milliohm.
+    pub ir_fail_mohm_per_cell: f64,
+    /// Leads, connector and power module, added once per pack, in milliohm.
+    pub harness_mohm: f64,
+    /// Sag per cell that draws a warning, in V.
+    pub sag_warn_v_per_cell: f64,
+    /// Sag per cell that fails the check, in V.
+    pub sag_fail_v_per_cell: f64,
+}
+
+/// Generic LiPo limits, cell count detected from the log.
+pub const LIPO: BatteryProfile = BatteryProfile {
+    name: "lipo",
+    chemistry: Chemistry::Lipo,
+    cells: None,
+    cell_full_v: 4.20,
+    cell_nominal_v: 3.70,
+    cell_warn_v: 3.50,
+    cell_fail_v: 3.30,
+    ir_warn_mohm_per_cell: 8.0,
+    ir_fail_mohm_per_cell: 15.0,
+    harness_mohm: 4.0,
+    sag_warn_v_per_cell: 0.30,
+    sag_fail_v_per_cell: 0.50,
+};
+
+/// Generic 21700 class Li-ion limits, cell count detected from the log.
+pub const LIION: BatteryProfile = BatteryProfile {
+    name: "liion",
+    chemistry: Chemistry::Liion,
+    cells: None,
+    cell_full_v: 4.20,
+    cell_nominal_v: 3.60,
+    cell_warn_v: 3.00,
+    cell_fail_v: 2.75,
+    ir_warn_mohm_per_cell: 30.0,
+    ir_fail_mohm_per_cell: 45.0,
+    harness_mohm: 4.0,
+    sag_warn_v_per_cell: 0.55,
+    sag_fail_v_per_cell: 0.80,
+};
+
+/// Names accepted by `--battery`.
+pub const PROFILE_NAMES: [&str; 4] = ["lipo", "liion", "lipo-4s", "liion-4s-21700"];
+
+impl BatteryProfile {
+    /// Looks a profile up by name.
+    pub fn by_name(name: &str) -> Option<Self> {
+        match name {
+            "lipo" => Some(LIPO),
+            "liion" => Some(LIION),
+            "lipo-4s" => Some(Self {
+                name: "lipo-4s",
+                cells: Some(4),
+                ..LIPO
+            }),
+            "liion-4s-21700" => Some(Self {
+                name: "liion-4s-21700",
+                cells: Some(4),
+                ..LIION
+            }),
+            _ => None,
+        }
+    }
+
+    /// The same profile with a fixed cell count.
+    pub fn with_cells(self, cells: u32) -> Self {
+        Self {
+            cells: Some(cells),
+            ..self
+        }
+    }
+
+    /// Cell count: the profile's own, or the smallest count that explains
+    /// the highest voltage seen (with 50 mV per cell of headroom).
+    pub fn resolve_cells(&self, max_voltage: f64) -> u32 {
+        if let Some(cells) = self.cells {
+            return cells;
+        }
+        if !max_voltage.is_finite() || max_voltage <= 0.0 {
+            return 4;
+        }
+        let cells = (max_voltage / (self.cell_full_v + 0.05) - 1e-9).ceil();
+        cells.clamp(1.0, 64.0) as u32
+    }
+
+    /// Pack level limits for a cell count.
+    pub fn thresholds(&self, cells: u32) -> BatteryThresholds {
+        let n = f64::from(cells);
+        BatteryThresholds {
+            cell_full_v: self.cell_full_v,
+            cell_nominal_v: self.cell_nominal_v,
+            min_cell_v: Limit::new(self.cell_warn_v, self.cell_fail_v),
+            pack_ir_mohm: Limit::new(
+                round_to(n * self.ir_warn_mohm_per_cell + self.harness_mohm, 1),
+                round_to(n * self.ir_fail_mohm_per_cell + self.harness_mohm, 1),
+            ),
+            ir_mohm_per_cell: Limit::new(self.ir_warn_mohm_per_cell, self.ir_fail_mohm_per_cell),
+            harness_mohm: self.harness_mohm,
+            sag_v: Limit::new(
+                round_to(n * self.sag_warn_v_per_cell, 2),
+                round_to(n * self.sag_fail_v_per_cell, 2),
+            ),
+            sag_v_per_cell: Limit::new(self.sag_warn_v_per_cell, self.sag_fail_v_per_cell),
+        }
+    }
+}
+
+/// The limits a pack is graded against.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct BatteryThresholds {
+    /// Voltage of a full cell.
+    pub cell_full_v: f64,
+    /// Nominal cell voltage.
+    pub cell_nominal_v: f64,
+    /// Lowest loaded cell voltage (lower is worse).
+    pub min_cell_v: Limit,
+    /// Pack resistance: cells times the per-cell limit plus the harness.
+    pub pack_ir_mohm: Limit,
+    /// Per-cell resistance limits the pack limit is built from.
+    pub ir_mohm_per_cell: Limit,
+    /// Harness allowance included in the pack limit.
+    pub harness_mohm: f64,
+    /// Pack sag: cells times the per-cell limit.
+    pub sag_v: Limit,
+    /// Per-cell sag limits.
+    pub sag_v_per_cell: Limit,
+}
+
+/// Battery samples collected from `BAT` (or `CURR`) records.
+#[derive(Debug, Clone, Default)]
+pub struct BatterySeries {
+    /// Seconds since boot.
+    pub t: Vec<f64>,
+    /// Pack voltage in V.
+    pub volt: Vec<f64>,
+    /// Current in A, NaN where not logged.
+    pub curr: Vec<f64>,
+    /// Consumed charge in mAh, NaN where not logged.
+    pub mah: Vec<f64>,
+    /// Resistance estimated by the autopilot in ohm, NaN where not logged.
+    pub res: Vec<f64>,
+}
+
+impl BatterySeries {
+    /// Appends one sample.
+    pub fn push(&mut self, t: f64, volt: f64, curr: f64, mah: f64, res: f64) {
+        self.t.push(t);
+        self.volt.push(volt);
+        self.curr.push(curr);
+        self.mah.push(mah);
+        self.res.push(res);
+    }
+
+    /// Number of samples.
+    pub fn len(&self) -> usize {
+        self.t.len()
+    }
+
+    /// True if there are no samples.
+    pub fn is_empty(&self) -> bool {
+        self.t.is_empty()
+    }
+}
+
+/// Voltage figures of a flight.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VoltageStats {
+    /// First valid sample.
+    pub start_v: f64,
+    /// Last valid sample.
+    pub end_v: f64,
+    /// Lowest sample.
+    pub min_v: f64,
+    /// Highest sample.
+    pub max_v: f64,
+    /// Seconds since boot at the lowest sample.
+    pub t_min_s: f64,
+}
+
+/// Current figures of a flight.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CurrentStats {
+    /// Highest current in A.
+    pub peak_a: f64,
+    /// Mean current in A.
+    pub mean_a: f64,
+    /// Spread between the 2.5th and 97.5th percentile in A.
+    pub span_a: f64,
+}
+
+/// Voltage sag figures.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SagStats {
+    /// Resting (no load) voltage the sag is measured from.
+    pub rest_v: f64,
+    /// `"idle_before_takeoff"` if measured in the first seconds at idle
+    /// current, `"extrapolated_to_zero_current"` if taken from the fit.
+    pub rest_source: &'static str,
+    /// Mean voltage over the top 5 % of current samples.
+    pub loaded_v: f64,
+    /// Resting voltage minus the lowest voltage of the flight.
+    pub max_sag_v: f64,
+    /// `max_sag_v` divided by the cell count.
+    pub max_sag_v_per_cell: f64,
+    /// Resting voltage minus the voltage at peak load.
+    pub sag_at_peak_v: f64,
+    /// `max_sag_v` as a percentage of the resting voltage.
+    pub sag_pct: Option<f64>,
+}
+
+/// The three resistance estimators, in milliohm.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IrMethods {
+    /// Least squares fit of `V = V0 - R I - k Q`.
+    pub regression: Option<f64>,
+    /// Median of `-dV/dI` over load steps.
+    pub load_steps: Option<f64>,
+    /// Slope of the mean voltage against the mean current over current bins.
+    pub binned: Option<f64>,
+}
+
+/// Internal resistance figures.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IrStats {
+    /// Pack resistance in milliohm: the median of the valid estimators.
+    /// `None` if the current did not vary enough.
+    pub estimated_mohm: Option<f64>,
+    /// `estimated_mohm` divided by the cell count.
+    pub per_cell_mohm: Option<f64>,
+    /// `"good"`, `"fair"` or `"poor"` agreement between the estimators, or
+    /// the reason why there is no estimate.
+    pub quality: String,
+    /// The individual estimators.
+    pub methods_mohm: IrMethods,
+    /// Coefficient of determination of the regression.
+    pub regression_r2: f64,
+    /// Load steps that entered the step estimator.
+    pub load_steps_used: usize,
+    /// Resistance logged by the autopilot (`BAT.Res`): median of the second
+    /// half of its non-zero values, in milliohm.
+    pub logged_res_mohm: Option<f64>,
+}
+
+/// The battery section of the health report.
+#[derive(Debug, Clone, Serialize)]
+pub struct BatteryReport {
+    /// Worst verdict of the graded metrics.
+    pub verdict: Verdict,
+    /// What drew a warning or a failure, or why there is no data.
+    pub reasons: Vec<String>,
+    /// Message the samples came from: `"BAT"` or `"CURR"`.
+    pub source: Option<&'static str>,
+    /// Battery instance analysed.
+    pub instance: Option<u64>,
+    /// Profile name.
+    pub profile: &'static str,
+    /// Cell chemistry.
+    pub chemistry: Chemistry,
+    /// Cell count used for the per-cell figures.
+    pub cells: Option<u32>,
+    /// `"override"` (`--cells`), `"profile"` or `"detected"` (from the
+    /// highest voltage).
+    pub cells_source: Option<&'static str>,
+    /// Valid samples.
+    pub samples: usize,
+    /// Voltage figures.
+    pub voltage: Option<VoltageStats>,
+    /// Lowest voltage divided by the cell count.
+    pub min_cell_v: Option<f64>,
+    /// Current figures, absent without a current sensor.
+    pub current: Option<CurrentStats>,
+    /// Charge used during the log in mAh (`CurrTot` last minus first, or
+    /// integrated current if `CurrTot` is not logged).
+    pub consumed_mah: Option<f64>,
+    /// Sag figures, absent without a current sensor.
+    pub sag: Option<SagStats>,
+    /// Resistance figures, absent without a current sensor.
+    pub ir: Option<IrStats>,
+    /// Limits used for grading.
+    pub thresholds: Option<BatteryThresholds>,
+    /// Remarks, for example a cell count that does not fit the voltage.
+    pub notes: Vec<String>,
+}
+
+impl BatteryReport {
+    fn no_data(profile: &BatteryProfile, reason: &str) -> Self {
+        Self {
+            verdict: Verdict::NoData,
+            reasons: vec![reason.to_owned()],
+            source: None,
+            instance: None,
+            profile: profile.name,
+            chemistry: profile.chemistry,
+            cells: None,
+            cells_source: None,
+            samples: 0,
+            voltage: None,
+            min_cell_v: None,
+            current: None,
+            consumed_mah: None,
+            sag: None,
+            ir: None,
+            thresholds: None,
+            notes: Vec::new(),
+        }
+    }
+}
+
+/// Result of [`resistance_regression`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Regression {
+    /// Resistance in ohm.
+    pub resistance: f64,
+    /// Voltage at zero current and zero charge used.
+    pub v0: f64,
+    /// Fall of the resting voltage per mAh used, in V.
+    pub soc_slope: f64,
+    /// Coefficient of determination.
+    pub r2: f64,
+}
+
+/// Fits `V = V0 - R I - k Q` by least squares.
+///
+/// The charge term `Q` takes out the slow fall of the resting voltage with
+/// state of charge, which would otherwise be mistaken for resistance in a
+/// flight that climbs first and hovers later. If the charge does not vary
+/// the fit drops that term.
+pub fn resistance_regression(volt: &[f64], curr: &[f64], mah: &[f64]) -> Option<Regression> {
+    let n = volt.len();
+    if n < 3 || curr.len() != n || mah.len() != n {
+        return None;
+    }
+    let nf = n as f64;
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / nf;
+    let (mv, mi, mq) = (mean(volt), mean(curr), mean(mah));
+    // Centred sums of squares and products.
+    let (mut sii, mut sqq, mut siq, mut siv, mut sqv, mut svv) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for ((&v, &i), &q) in volt.iter().zip(curr).zip(mah) {
+        let (dv, di, dq) = (v - mv, i - mi, q - mq);
+        sii += di * di;
+        sqq += dq * dq;
+        siq += di * dq;
+        siv += di * dv;
+        sqv += dq * dv;
+        svv += dv * dv;
+    }
+    if sii <= 0.0 {
+        return None;
+    }
+    let det = sii * sqq - siq * siq;
+    // Slopes of V against I and Q. Fall back to I alone when Q is constant
+    // or collinear with I.
+    let (bi, bq) = if sqq > 0.0 && det > 1e-12 * sii * sqq {
+        ((siv * sqq - sqv * siq) / det, (sqv * sii - siv * siq) / det)
+    } else {
+        (siv / sii, 0.0)
+    };
+    let v0 = mv - bi * mi - bq * mq;
+    let ss_res: f64 = volt
+        .iter()
+        .zip(curr)
+        .zip(mah)
+        .map(|((&v, &i), &q)| {
+            let fitted = v0 + bi * i + bq * q;
+            (v - fitted) * (v - fitted)
+        })
+        .sum();
+    let r2 = if svv > 0.0 { 1.0 - ss_res / svv } else { 0.0 };
+    Some(Regression {
+        resistance: -bi,
+        v0,
+        soc_slope: -bq,
+        r2,
+    })
+}
+
+/// Median of `-dV/dI` over load steps: pairs of samples `lag_s` apart whose
+/// current differs by at least `min_step_a`. Returns the resistance in ohm
+/// (if at least three steps are usable) and the number of steps used.
+pub fn resistance_steps(
+    t: &[f64],
+    volt: &[f64],
+    curr: &[f64],
+    lag_s: f64,
+    min_step_a: f64,
+) -> (Option<f64>, usize) {
+    let n = t.len();
+    if n < 4 || volt.len() != n || curr.len() != n {
+        return (None, 0);
+    }
+    let mut dts: Vec<f64> = t.windows(2).map(|w| w[1] - w[0]).collect();
+    let dt = median(&mut dts).unwrap_or(0.0);
+    let lag = if dt > 0.0 {
+        ((lag_s / dt).round() as usize).max(1)
+    } else {
+        1
+    };
+    if lag >= n {
+        return (None, 0);
+    }
+    let mut ratios: Vec<f64> = Vec::new();
+    let mut steps = 0usize;
+    for i in lag..n {
+        let di = curr[i] - curr[i - lag];
+        if di.abs() < min_step_a {
+            continue;
+        }
+        steps += 1;
+        let ratio = -(volt[i] - volt[i - lag]) / di;
+        if ratio.is_finite() && ratio > 0.0 && ratio < 2.0 {
+            ratios.push(ratio);
+        }
+    }
+    if steps < 3 || ratios.len() < 3 {
+        let used = if steps < 3 { steps } else { ratios.len() };
+        return (None, used);
+    }
+    let used = ratios.len();
+    (median(&mut ratios), used)
+}
+
+/// Slope of the mean voltage against the mean current over `bins` equal
+/// width current bins, in ohm.
+///
+/// Every bin counts once, so a long hover does not outweigh the brief high
+/// current moments. `soc_slope` (V per mAh, from the regression) takes the
+/// state of charge trend out first.
+pub fn resistance_binned(
+    volt: &[f64],
+    curr: &[f64],
+    mah: &[f64],
+    soc_slope: f64,
+    bins: usize,
+) -> Option<f64> {
+    let n = volt.len();
+    if n == 0 || curr.len() != n || mah.len() != n || bins == 0 {
+        return None;
+    }
+    let lo = curr.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = curr.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = hi - lo;
+    if span.is_nan() || span < MIN_CURRENT_SPAN_A {
+        return None;
+    }
+    let width = (hi - lo) / bins as f64;
+    let mut sum_i = vec![0.0f64; bins];
+    let mut sum_v = vec![0.0f64; bins];
+    let mut count = vec![0usize; bins];
+    for ((&v, &i), &q) in volt.iter().zip(curr).zip(mah) {
+        let bin = (((i - lo) / width) as usize).min(bins - 1);
+        sum_i[bin] += i;
+        sum_v[bin] += v + soc_slope * q;
+        count[bin] += 1;
+    }
+    let points: Vec<(f64, f64)> = (0..bins)
+        .filter(|&b| count[b] >= 3)
+        .map(|b| (sum_i[b] / count[b] as f64, sum_v[b] / count[b] as f64))
+        .collect();
+    if points.len() < 3 {
+        return None;
+    }
+    let m = points.len() as f64;
+    let mean_x = points.iter().map(|p| p.0).sum::<f64>() / m;
+    let mean_y = points.iter().map(|p| p.1).sum::<f64>() / m;
+    let sxx: f64 = points.iter().map(|p| (p.0 - mean_x) * (p.0 - mean_x)).sum();
+    let sxy: f64 = points.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
+    (sxx > 0.0).then(|| -sxy / sxx)
+}
+
+/// Grades a battery series against a profile.
+///
+/// `cells_override` is the `--cells` option. `source` and `instance` name
+/// where the samples came from.
+pub fn analyze(
+    series: &BatterySeries,
+    profile: &BatteryProfile,
+    cells_override: Option<u32>,
+    source: &'static str,
+    instance: u64,
+) -> BatteryReport {
+    if series.is_empty() {
+        return BatteryReport::no_data(profile, "no BAT or CURR records in the log");
+    }
+    // Keep samples with a plausible voltage.
+    let keep: Vec<usize> = (0..series.len())
+        .filter(|&i| series.volt[i].is_finite() && series.volt[i] > 0.5)
+        .collect();
+    if keep.len() < 10 {
+        return BatteryReport::no_data(profile, "fewer than 10 valid battery samples");
+    }
+    let pick = |v: &[f64]| -> Vec<f64> { keep.iter().map(|&i| v[i]).collect() };
+    let t = pick(&series.t);
+    let volt = pick(&series.volt);
+    let curr_raw = pick(&series.curr);
+    let mah_raw = pick(&series.mah);
+    let res_raw = pick(&series.res);
+    let n = volt.len();
+
+    let finite_curr = curr_raw.iter().filter(|c| c.is_finite()).count();
+    let peak_curr = curr_raw
+        .iter()
+        .copied()
+        .filter(|c| c.is_finite())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let has_current = finite_curr > n / 2 && peak_curr > 0.2;
+    let curr: Vec<f64> = curr_raw
+        .iter()
+        .map(|c| if c.is_finite() { *c } else { 0.0 })
+        .collect();
+
+    // Charge used: the logged counter if it is there, else integrated current.
+    let finite_mah = mah_raw.iter().filter(|q| q.is_finite()).count();
+    let mah: Vec<f64> = if finite_mah > n / 2 {
+        let clean: Vec<f64> = mah_raw
+            .iter()
+            .map(|q| if q.is_finite() { *q } else { 0.0 })
+            .collect();
+        let first = clean[0];
+        clean.iter().map(|q| q - first).collect()
+    } else {
+        let mut total = 0.0;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let dt = if i == 0 { 0.0 } else { t[i] - t[i - 1] };
+            total += curr[i] * dt / 3.6;
+            out.push(total);
+        }
+        out
+    };
+
+    let (min_index, min_v) = volt
+        .iter()
+        .copied()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or((0, volt[0]));
+    let max_v = volt.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+    let profile = match cells_override {
+        Some(cells) => profile.with_cells(cells),
+        None => *profile,
+    };
+    let cells = profile.resolve_cells(max_v);
+    let cells_source = if cells_override.is_some() {
+        "override"
+    } else if profile.cells.is_some() {
+        "profile"
+    } else {
+        "detected"
+    };
+    let cells_f = f64::from(cells);
+    let thresholds = profile.thresholds(cells);
+    let min_cell_v = min_v / cells_f;
+
+    let mut notes = Vec::new();
+    let expected_full = cells_f * profile.cell_full_v;
+    if profile.cells.is_some() && max_v > expected_full + 0.3 {
+        notes.push(format!(
+            "highest voltage {max_v:.2} V is above a full {cells}S pack ({expected_full:.1} V): \
+             check --cells or the battery profile"
+        ));
+    } else if profile.cells.is_some() && max_v < (cells_f - 1.0) * profile.cell_full_v + 0.2 {
+        notes.push(format!(
+            "highest voltage {max_v:.2} V looks like fewer than {cells} cells: \
+             check --cells or the battery profile"
+        ));
+    }
+
+    let mut verdict = Verdict::Pass;
+    let mut reasons = Vec::new();
+    let mut grade = |v: Verdict, text: String| {
+        if v > Verdict::Pass {
+            reasons.push(text);
+        }
+        verdict = verdict.max(v);
+    };
+    grade(
+        thresholds.min_cell_v.grade_low(min_cell_v),
+        format!(
+            "lowest loaded cell voltage {min_cell_v:.3} V (warn below {} V, fail below {} V)",
+            thresholds.min_cell_v.warn, thresholds.min_cell_v.fail
+        ),
+    );
+
+    let voltage = VoltageStats {
+        start_v: round_to(volt[0], 3),
+        end_v: round_to(volt[n - 1], 3),
+        min_v: round_to(min_v, 3),
+        max_v: round_to(max_v, 3),
+        t_min_s: round_to(t[min_index], 3),
+    };
+
+    let mut report = BatteryReport {
+        verdict: Verdict::Pass,
+        reasons: Vec::new(),
+        source: Some(source),
+        instance: Some(instance),
+        profile: profile.name,
+        chemistry: profile.chemistry,
+        cells: Some(cells),
+        cells_source: Some(cells_source),
+        samples: n,
+        voltage: Some(voltage),
+        min_cell_v: Some(round_to(min_cell_v, 3)),
+        current: None,
+        consumed_mah: None,
+        sag: None,
+        ir: None,
+        thresholds: Some(thresholds),
+        notes: Vec::new(),
+    };
+
+    if !has_current {
+        notes.push(String::from(
+            "no current sensor data: resistance and sag are not available",
+        ));
+    } else {
+        let span = {
+            let mut sorted = curr.clone();
+            let hi = percentile(&mut sorted, 97.5).unwrap_or(0.0);
+            let lo = percentile(&mut sorted, 2.5).unwrap_or(0.0);
+            hi - lo
+        };
+        let mean_curr = curr.iter().sum::<f64>() / n as f64;
+        report.current = Some(CurrentStats {
+            peak_a: round_to(peak_curr, 2),
+            mean_a: round_to(mean_curr, 2),
+            span_a: round_to(span, 2),
+        });
+        report.consumed_mah = Some(round_to(mah[n - 1], 1));
+
+        let regression = resistance_regression(&volt, &curr, &mah);
+        let (r_step, steps_used) = resistance_steps(&t, &volt, &curr, 0.5, 2.0);
+        let soc_slope = regression.map_or(0.0, |r| r.soc_slope);
+        let r_bin = resistance_binned(&volt, &curr, &mah, soc_slope, 8);
+        let r_reg = regression.map(|r| r.resistance);
+        let plausible = |r: &f64| r.is_finite() && *r > 0.0 && *r < 2.0;
+        let mut valid: Vec<f64> = [r_reg, r_step, r_bin]
+            .into_iter()
+            .flatten()
+            .filter(plausible)
+            .collect();
+        let r2 = regression.map_or(0.0, |r| r.r2);
+        let to_mohm = |r: Option<f64>| round_opt(r.map(|r| r * 1000.0), 2);
+
+        let (estimated, quality) = if span < MIN_CURRENT_SPAN_A || valid.is_empty() {
+            (
+                None,
+                format!(
+                    "current only varied by {span:.1} A: not enough load change to measure resistance"
+                ),
+            )
+        } else {
+            let lowest = valid.iter().copied().fold(f64::INFINITY, f64::min);
+            let highest = valid.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mid = median(&mut valid).unwrap_or(0.0);
+            let spread = (highest - lowest) / mid.max(1e-9);
+            let quality = if spread < 0.25 && r2 > 0.8 {
+                "good"
+            } else if spread < 0.6 {
+                "fair"
+            } else {
+                "poor"
+            };
+            (Some(mid * 1000.0), quality.to_owned())
+        };
+
+        let logged = {
+            let usable: Vec<f64> = res_raw
+                .iter()
+                .copied()
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .collect();
+            let mut second_half = usable[usable.len() / 2..].to_vec();
+            median(&mut second_half).map(|r| r * 1000.0)
+        };
+
+        if let Some(ir) = estimated {
+            grade(
+                thresholds.pack_ir_mohm.grade_high(ir),
+                format!(
+                    "pack resistance {ir:.1} mOhm (warn at {} mOhm, fail at {} mOhm for {cells} cells)",
+                    thresholds.pack_ir_mohm.warn, thresholds.pack_ir_mohm.fail
+                ),
+            );
+        }
+        report.ir = Some(IrStats {
+            estimated_mohm: round_opt(estimated, 2),
+            per_cell_mohm: round_opt(estimated.map(|ir| ir / cells_f), 2),
+            quality,
+            methods_mohm: IrMethods {
+                regression: to_mohm(r_reg),
+                load_steps: to_mohm(r_step),
+                binned: to_mohm(r_bin),
+            },
+            regression_r2: round_to(r2, 4),
+            load_steps_used: steps_used,
+            logged_res_mohm: round_opt(logged, 2),
+        });
+
+        // Sag: resting voltage against the lowest voltage under load.
+        let idle_limit = (0.05 * peak_curr).max(1.0);
+        let mut early_idle: Vec<f64> = (0..n)
+            .filter(|&i| curr[i] <= idle_limit && t[i] <= t[0] + 5.0)
+            .map(|i| volt[i])
+            .collect();
+        let (rest_v, rest_source) = match (early_idle.len() >= 3, regression) {
+            (true, _) => (
+                median(&mut early_idle).unwrap_or(volt[0]),
+                "idle_before_takeoff",
+            ),
+            (false, Some(fit)) => (fit.v0, "extrapolated_to_zero_current"),
+            (false, None) => (max_v, "highest_voltage"),
+        };
+        let heavy_limit = {
+            let mut sorted = curr.clone();
+            percentile(&mut sorted, 95.0).unwrap_or(peak_curr)
+        };
+        let heavy: Vec<f64> = (0..n)
+            .filter(|&i| curr[i] >= heavy_limit)
+            .map(|i| volt[i])
+            .collect();
+        let loaded_v = if heavy.is_empty() {
+            min_v
+        } else {
+            heavy.iter().sum::<f64>() / heavy.len() as f64
+        };
+        let sag = rest_v - min_v;
+        grade(
+            thresholds.sag_v.grade_high(sag),
+            format!(
+                "voltage sag {sag:.2} V (warn at {} V, fail at {} V for {cells} cells)",
+                thresholds.sag_v.warn, thresholds.sag_v.fail
+            ),
+        );
+        report.sag = Some(SagStats {
+            rest_v: round_to(rest_v, 3),
+            rest_source,
+            loaded_v: round_to(loaded_v, 3),
+            max_sag_v: round_to(sag, 3),
+            max_sag_v_per_cell: round_to(sag / cells_f, 3),
+            sag_at_peak_v: round_to(rest_v - loaded_v, 3),
+            sag_pct: (rest_v > 0.0).then(|| round_to(100.0 * sag / rest_v, 2)),
+        });
+    }
+
+    report.verdict = verdict;
+    report.reasons = reasons;
+    report.notes = notes;
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic noise in [-1, 1).
+    struct Noise(u64);
+
+    impl Noise {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        }
+    }
+
+    /// A 10 Hz flight: idle, then a hover with throttle punches. The pack
+    /// has `cells` cells at `cell_v` resting voltage, resistance `r_ohm`
+    /// and loses `k` V per mAh.
+    fn flight(cells: u32, cell_v: f64, r_ohm: f64, k: f64, noise_v: f64) -> BatterySeries {
+        let mut noise = Noise(0x2545_f491_4f6c_dd1d);
+        let mut series = BatterySeries::default();
+        let v0 = f64::from(cells) * cell_v;
+        let mut mah = 0.0;
+        for i in 0..3000 {
+            let t = 100.0 + i as f64 * 0.1;
+            let phase = i % 200;
+            let curr = if i < 30 {
+                0.4
+            } else if phase < 40 {
+                38.0
+            } else if phase < 60 {
+                9.0
+            } else {
+                18.0 + 2.0 * ((i as f64) * 0.05).sin()
+            };
+            mah += curr * 0.1 / 3.6;
+            let volt = v0 - r_ohm * curr - k * mah + noise_v * noise.next();
+            series.push(t, volt, curr, mah, r_ohm * 0.9);
+        }
+        series
+    }
+
+    fn lipo() -> BatteryProfile {
+        BatteryProfile::by_name("lipo").unwrap()
+    }
+
+    fn liion() -> BatteryProfile {
+        BatteryProfile::by_name("liion").unwrap()
+    }
+
+    #[test]
+    fn profiles_carry_the_documented_limits() {
+        let p = lipo();
+        assert_eq!(p.chemistry, Chemistry::Lipo);
+        assert_eq!((p.cell_full_v, p.cell_nominal_v), (4.20, 3.70));
+        assert_eq!((p.cell_warn_v, p.cell_fail_v), (3.50, 3.30));
+        assert_eq!(
+            (p.ir_warn_mohm_per_cell, p.ir_fail_mohm_per_cell),
+            (8.0, 15.0)
+        );
+        assert_eq!(p.harness_mohm, 4.0);
+        assert_eq!((p.sag_warn_v_per_cell, p.sag_fail_v_per_cell), (0.30, 0.50));
+        assert_eq!(p.cells, None);
+
+        let p = liion();
+        assert_eq!(p.chemistry, Chemistry::Liion);
+        assert_eq!((p.cell_full_v, p.cell_nominal_v), (4.20, 3.60));
+        assert_eq!((p.cell_warn_v, p.cell_fail_v), (3.00, 2.75));
+        assert_eq!(
+            (p.ir_warn_mohm_per_cell, p.ir_fail_mohm_per_cell),
+            (30.0, 45.0)
+        );
+        assert_eq!(p.harness_mohm, 4.0);
+        assert_eq!((p.sag_warn_v_per_cell, p.sag_fail_v_per_cell), (0.55, 0.80));
+
+        let p = BatteryProfile::by_name("lipo-4s").unwrap();
+        assert_eq!(
+            (p.name, p.cells, p.chemistry),
+            ("lipo-4s", Some(4), Chemistry::Lipo)
+        );
+        let p = BatteryProfile::by_name("liion-4s-21700").unwrap();
+        assert_eq!(
+            (p.name, p.cells, p.chemistry),
+            ("liion-4s-21700", Some(4), Chemistry::Liion)
+        );
+        assert!(BatteryProfile::by_name("nimh").is_none());
+        for name in PROFILE_NAMES {
+            assert_eq!(BatteryProfile::by_name(name).unwrap().name, name);
+        }
+    }
+
+    #[test]
+    fn pack_thresholds_scale_with_cells() {
+        let t = lipo().thresholds(4);
+        assert_eq!(t.pack_ir_mohm, Limit::new(36.0, 64.0));
+        assert_eq!(t.sag_v, Limit::new(1.2, 2.0));
+        assert_eq!(t.min_cell_v, Limit::new(3.5, 3.3));
+        let t = lipo().thresholds(6);
+        assert_eq!(t.pack_ir_mohm, Limit::new(52.0, 94.0));
+        assert_eq!(t.sag_v, Limit::new(1.8, 3.0));
+        let t = liion().thresholds(4);
+        assert_eq!(t.pack_ir_mohm, Limit::new(124.0, 184.0));
+        assert_eq!(t.sag_v, Limit::new(2.2, 3.2));
+        assert_eq!(t.min_cell_v, Limit::new(3.0, 2.75));
+        let t = liion().thresholds(3);
+        assert_eq!(t.pack_ir_mohm, Limit::new(94.0, 139.0));
+        assert_eq!(t.sag_v, Limit::new(1.65, 2.4));
+    }
+
+    #[test]
+    fn cell_count_detection() {
+        let p = lipo();
+        for (volts, cells) in [
+            (4.2, 1),
+            (8.4, 2),
+            (12.6, 3),
+            (12.3, 3),
+            (16.8, 4),
+            (16.0, 4),
+            (17.0, 4),
+            (17.1, 5),
+            (25.2, 6),
+            (50.4, 12),
+        ] {
+            assert_eq!(p.resolve_cells(volts), cells, "{volts} V");
+        }
+        assert_eq!(p.resolve_cells(f64::NAN), 4);
+        assert_eq!(p.resolve_cells(0.0), 4);
+        assert_eq!(p.with_cells(6).resolve_cells(12.6), 6);
+        assert_eq!(
+            BatteryProfile::by_name("lipo-4s")
+                .unwrap()
+                .resolve_cells(25.0),
+            4
+        );
+    }
+
+    #[test]
+    fn regression_recovers_resistance_and_soc_slope() {
+        let series = flight(4, 4.15, 0.024, 0.0004, 0.0);
+        let fit = resistance_regression(&series.volt, &series.curr, &series.mah).unwrap();
+        assert!((fit.resistance - 0.024).abs() < 1e-9, "{fit:?}");
+        assert!((fit.soc_slope - 0.0004).abs() < 1e-9);
+        assert!((fit.v0 - 16.6).abs() < 1e-6);
+        assert!(fit.r2 > 0.999_999);
+
+        // Without the charge term the same resistance comes out of a flat pack.
+        let flat = flight(4, 4.15, 0.024, 0.0, 0.0);
+        let zeros = vec![0.0; flat.len()];
+        let fit = resistance_regression(&flat.volt, &flat.curr, &zeros).unwrap();
+        assert!((fit.resistance - 0.024).abs() < 1e-9);
+        assert_eq!(fit.soc_slope, 0.0);
+
+        assert!(resistance_regression(&[1.0, 2.0], &[1.0, 2.0], &[0.0, 0.0]).is_none());
+        // Constant current: no slope to fit.
+        assert!(resistance_regression(&[3.0; 5], &[2.0; 5], &[0.0; 5]).is_none());
+    }
+
+    #[test]
+    fn step_and_bin_estimators_recover_resistance() {
+        let series = flight(4, 4.15, 0.030, 0.0004, 0.0);
+        let (r, used) = resistance_steps(&series.t, &series.volt, &series.curr, 0.5, 2.0);
+        assert!(used > 50, "{used} steps");
+        // The charge used during a half second step biases the estimate a little.
+        assert!((r.unwrap() - 0.030).abs() < 0.001, "{r:?}");
+
+        let r = resistance_binned(&series.volt, &series.curr, &series.mah, 0.0004, 8).unwrap();
+        assert!((r - 0.030).abs() < 1e-6, "{r}");
+
+        // Too little load change.
+        let calm = BatterySeries {
+            t: (0..100).map(|i| i as f64 * 0.1).collect(),
+            volt: vec![16.0; 100],
+            curr: (0..100).map(|i| 10.0 + (i % 3) as f64 * 0.1).collect(),
+            mah: vec![0.0; 100],
+            res: vec![f64::NAN; 100],
+        };
+        assert_eq!(
+            resistance_steps(&calm.t, &calm.volt, &calm.curr, 0.5, 2.0),
+            (None, 0)
+        );
+        assert!(resistance_binned(&calm.volt, &calm.curr, &calm.mah, 0.0, 8).is_none());
+        assert_eq!(
+            resistance_steps(&[0.0, 0.1], &[1.0, 1.0], &[1.0, 5.0], 0.5, 2.0),
+            (None, 0)
+        );
+    }
+
+    #[test]
+    fn healthy_lipo_passes() {
+        // 4S, 5 mOhm per cell plus 4 mOhm harness = 24 mOhm.
+        let series = flight(4, 4.15, 0.024, 0.0001, 0.004);
+        let report = analyze(&series, &lipo(), None, "BAT", 0);
+        assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.reasons);
+        assert!(report.reasons.is_empty());
+        assert_eq!(report.cells, Some(4));
+        assert_eq!(report.cells_source, Some("detected"));
+        assert_eq!(report.samples, 3000);
+        assert_eq!(report.source, Some("BAT"));
+        let ir = report.ir.as_ref().unwrap();
+        let estimate = ir.estimated_mohm.unwrap();
+        assert!((estimate - 24.0).abs() < 1.0, "{estimate} mOhm");
+        assert!((ir.per_cell_mohm.unwrap() - 6.0).abs() < 0.25);
+        assert_eq!(ir.quality, "good");
+        assert_eq!(ir.logged_res_mohm, Some(21.6));
+        assert!(ir.load_steps_used > 50);
+        let current = report.current.as_ref().unwrap();
+        assert_eq!(current.peak_a, 38.0);
+        assert!(current.span_a > 25.0);
+        let sag = report.sag.as_ref().unwrap();
+        assert_eq!(sag.rest_source, "idle_before_takeoff");
+        assert!((sag.rest_v - 16.59).abs() < 0.02, "{}", sag.rest_v);
+        assert!(
+            sag.max_sag_v > 0.9 && sag.max_sag_v < 1.2,
+            "{}",
+            sag.max_sag_v
+        );
+        let consumed = report.consumed_mah.unwrap();
+        assert!(consumed > 1500.0 && consumed < 1800.0, "{consumed}");
+        let t = report.thresholds.unwrap();
+        assert_eq!(t.pack_ir_mohm, Limit::new(36.0, 64.0));
+    }
+
+    #[test]
+    fn resistance_limits_differ_by_chemistry() {
+        // 4S at 100 mOhm: far past the LiPo failure limit (64 mOhm), inside
+        // the Li-ion warning limit (124 mOhm).
+        let series = flight(4, 4.15, 0.100, 0.0002, 0.002);
+        let report = analyze(&series, &lipo(), None, "BAT", 0);
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert!(report.reasons.iter().any(|r| r.contains("pack resistance")));
+        assert!(
+            report.reasons.iter().any(|r| r.contains("sag")),
+            "{:?}",
+            report.reasons
+        );
+
+        let report = analyze(&series, &liion(), None, "BAT", 0);
+        let ir = report.ir.as_ref().unwrap().estimated_mohm.unwrap();
+        assert!((ir - 100.0).abs() < 3.0, "{ir}");
+        assert!(report
+            .reasons
+            .iter()
+            .all(|r| !r.contains("pack resistance")));
+        // 3.8 V of sag is over the Li-ion limit of 3.2 V for four cells.
+        assert_eq!(report.verdict, Verdict::Fail);
+
+        // 4S at 140 mOhm with a light load: a Li-ion warning on resistance.
+        let mut light = flight(4, 4.15, 0.140, 0.0002, 0.002);
+        for i in 0..light.len() {
+            let scaled = light.curr[i] * 0.3;
+            light.volt[i] += 0.140 * (light.curr[i] - scaled);
+            light.curr[i] = scaled;
+        }
+        let report = analyze(&light, &liion(), None, "BAT", 0);
+        assert_eq!(report.verdict, Verdict::Warn, "{:?}", report.reasons);
+        assert_eq!(report.reasons.len(), 1);
+        assert!(report.reasons[0].contains("pack resistance"));
+    }
+
+    #[test]
+    fn cell_voltage_limits_differ_by_chemistry() {
+        // 3.45 V per cell resting, light sag: LiPo warns, Li-ion passes.
+        let series = flight(4, 3.45, 0.004, 0.0, 0.0);
+        let report = analyze(&series, &lipo(), Some(4), "BAT", 0);
+        assert_eq!(report.verdict, Verdict::Warn);
+        assert_eq!(report.cells_source, Some("override"));
+        assert!(report.reasons[0].contains("cell voltage"));
+        let report = analyze(&series, &liion(), Some(4), "BAT", 0);
+        assert_eq!(report.verdict, Verdict::Pass);
+
+        // 3.2 V per cell: LiPo fails, Li-ion still passes.
+        let series = flight(4, 3.2, 0.004, 0.0, 0.0);
+        assert_eq!(
+            analyze(&series, &lipo(), Some(4), "BAT", 0).verdict,
+            Verdict::Fail
+        );
+        assert_eq!(
+            analyze(&series, &liion(), Some(4), "BAT", 0).verdict,
+            Verdict::Pass
+        );
+
+        // 2.9 V per cell warns on Li-ion, 2.7 V fails.
+        let series = flight(4, 2.9, 0.004, 0.0, 0.0);
+        assert_eq!(
+            analyze(&series, &liion(), Some(4), "BAT", 0).verdict,
+            Verdict::Warn
+        );
+        let series = flight(4, 2.7, 0.004, 0.0, 0.0);
+        assert_eq!(
+            analyze(&series, &liion(), Some(4), "BAT", 0).verdict,
+            Verdict::Fail
+        );
+    }
+
+    #[test]
+    fn sag_limits_differ_by_chemistry() {
+        // 4S, 40 mOhm, 38 A peak: about 1.5 V of sag (0.38 V per cell).
+        // LiPo warns at 1.2 V; resistance (36 mOhm) warns too. Li-ion
+        // allows 2.2 V and 124 mOhm.
+        let series = flight(4, 4.15, 0.040, 0.0, 0.0);
+        let report = analyze(&series, &lipo(), None, "BAT", 0);
+        assert_eq!(report.verdict, Verdict::Warn);
+        assert!(report.reasons.iter().any(|r| r.contains("sag")));
+        let sag = report.sag.as_ref().unwrap();
+        assert!((sag.max_sag_v - 1.504).abs() < 0.01, "{}", sag.max_sag_v);
+        assert!((sag.max_sag_v_per_cell - 0.376).abs() < 0.003);
+        assert!((sag.sag_at_peak_v - 1.504).abs() < 0.01);
+        let report = analyze(&series, &liion(), None, "BAT", 0);
+        assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.reasons);
+    }
+
+    #[test]
+    fn profile_cell_count_and_notes() {
+        let series = flight(3, 4.2, 0.02, 0.0, 0.0);
+        let profile = BatteryProfile::by_name("lipo-4s").unwrap();
+        let report = analyze(&series, &profile, None, "BAT", 0);
+        assert_eq!(report.cells, Some(4));
+        assert_eq!(report.cells_source, Some("profile"));
+        assert!(
+            report.notes[0].contains("fewer than 4 cells"),
+            "{:?}",
+            report.notes
+        );
+        // 12.6 V over four cells is 3.15 V per cell: a failure for LiPo.
+        assert_eq!(report.verdict, Verdict::Fail);
+
+        let series = flight(6, 4.2, 0.03, 0.0, 0.0);
+        let report = analyze(&series, &profile, None, "BAT", 0);
+        assert!(report.notes[0].contains("above a full 4S pack"));
+    }
+
+    #[test]
+    fn missing_or_thin_data() {
+        let empty = BatterySeries::default();
+        let report = analyze(&empty, &lipo(), None, "BAT", 0);
+        assert_eq!(report.verdict, Verdict::NoData);
+        assert!(report.voltage.is_none());
+
+        let mut few = BatterySeries::default();
+        for i in 0..5 {
+            few.push(i as f64, 12.0, 1.0, 0.0, f64::NAN);
+        }
+        assert_eq!(
+            analyze(&few, &lipo(), None, "BAT", 0).verdict,
+            Verdict::NoData
+        );
+
+        // Voltage only: graded on cell voltage, no resistance or sag.
+        let mut volts_only = BatterySeries::default();
+        for i in 0..100 {
+            volts_only.push(i as f64 * 0.1, 15.9, f64::NAN, f64::NAN, f64::NAN);
+        }
+        let report = analyze(&volts_only, &lipo(), None, "CURR", 0);
+        assert_eq!(report.verdict, Verdict::Pass);
+        assert!(report.current.is_none() && report.ir.is_none() && report.sag.is_none());
+        assert!(report.notes[0].contains("no current sensor"));
+        assert_eq!(report.source, Some("CURR"));
+
+        // Steady current: voltage and sag are graded, resistance is not.
+        let mut steady = BatterySeries::default();
+        for i in 0..200 {
+            steady.push(
+                i as f64 * 0.1,
+                16.0 - i as f64 * 0.001,
+                12.0,
+                f64::NAN,
+                f64::NAN,
+            );
+        }
+        let report = analyze(&steady, &lipo(), None, "BAT", 0);
+        let ir = report.ir.as_ref().unwrap();
+        assert_eq!(ir.estimated_mohm, None);
+        assert!(ir.quality.contains("not enough load change"));
+        // Integrated: 12 A for 19.9 s.
+        assert_eq!(report.consumed_mah, Some(66.3));
+    }
+}

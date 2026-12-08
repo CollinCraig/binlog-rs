@@ -1,0 +1,366 @@
+//! Borrowed records and field decoding.
+
+use crate::format::{trim_nul, FieldDef, FieldType, FormatDef};
+
+/// One decoded field value.
+///
+/// Strings and arrays borrow from the log buffer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Value<'a> {
+    /// Signed integer (`b`, `h`, `i`, `q`).
+    Int(i64),
+    /// Unsigned integer (`B`, `H`, `I`, `Q`, `M`).
+    UInt(u64),
+    /// Single precision float (`f`, `g`).
+    F32(f32),
+    /// Double precision float (`d`) or a scaled integer (`c`, `C`, `e`, `E`, `L`).
+    F64(f64),
+    /// String (`n`, `N`, `Z`), cut at the first NUL byte.
+    Str(&'a str),
+    /// String field whose bytes are not valid UTF-8, cut at the first NUL byte.
+    Bytes(&'a [u8]),
+    /// Array of 32 `i16` values (`a`).
+    I16Array(I16Array<'a>),
+}
+
+impl<'a> Value<'a> {
+    /// The value as `f64`, for every numeric type.
+    pub fn as_f64(&self) -> Option<f64> {
+        match *self {
+            Value::Int(v) => Some(v as f64),
+            Value::UInt(v) => Some(v as f64),
+            Value::F32(v) => Some(f64::from(v)),
+            Value::F64(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The value as `i64`, for integer types that fit.
+    pub fn as_i64(&self) -> Option<i64> {
+        match *self {
+            Value::Int(v) => Some(v),
+            Value::UInt(v) => i64::try_from(v).ok(),
+            _ => None,
+        }
+    }
+
+    /// The value as `u64`, for integer types that are not negative.
+    pub fn as_u64(&self) -> Option<u64> {
+        match *self {
+            Value::Int(v) => u64::try_from(v).ok(),
+            Value::UInt(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The string, if the field is a string with valid UTF-8 content.
+    pub fn as_str(&self) -> Option<&'a str> {
+        match *self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The raw bytes of a string field, cut at the first NUL byte.
+    pub fn as_bytes(&self) -> Option<&'a [u8]> {
+        match *self {
+            Value::Str(s) => Some(s.as_bytes()),
+            Value::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+}
+
+/// A borrowed array of 32 little endian `i16` values (format character `a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct I16Array<'a>(&'a [u8]);
+
+impl<'a> I16Array<'a> {
+    /// Number of elements, always 32 for a well formed field.
+    pub fn len(&self) -> usize {
+        self.0.len() / 2
+    }
+
+    /// True if the array holds no elements.
+    pub fn is_empty(&self) -> bool {
+        self.0.len() < 2
+    }
+
+    /// Element `index`, or `None` past the end.
+    pub fn get(&self, index: usize) -> Option<i16> {
+        let start = index.checked_mul(2)?;
+        read(self.0, start).map(i16::from_le_bytes)
+    }
+
+    /// Iterates over the elements.
+    pub fn iter(&self) -> impl Iterator<Item = i16> + 'a {
+        let array = *self;
+        (0..array.len()).filter_map(move |index| array.get(index))
+    }
+
+    /// The underlying 64 bytes.
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.0
+    }
+}
+
+/// One record of the log.
+///
+/// The payload borrows from the log buffer (`'a`) and the layout borrows
+/// from the [`Reader`](crate::Reader) that produced the record (`'f`). A
+/// record is two pointers and an offset; it is `Copy` and owns nothing.
+#[derive(Debug, Clone, Copy)]
+pub struct Record<'a, 'f> {
+    payload: &'a [u8],
+    format: &'f FormatDef,
+    offset: usize,
+}
+
+impl<'a, 'f> Record<'a, 'f> {
+    /// Pairs a payload with its layout.
+    ///
+    /// `payload` is the record without its three header bytes and `offset`
+    /// is the position of the record in the log. Field access returns `None`
+    /// if the payload is shorter than the layout expects.
+    pub fn new(payload: &'a [u8], format: &'f FormatDef, offset: usize) -> Self {
+        Self {
+            payload,
+            format,
+            offset,
+        }
+    }
+
+    /// The layout of this record.
+    pub fn format(&self) -> &'f FormatDef {
+        self.format
+    }
+
+    /// Message type id.
+    pub fn type_id(&self) -> u8 {
+        self.format.type_id()
+    }
+
+    /// Message name, for example `"IMU"`.
+    pub fn name(&self) -> &'f str {
+        self.format.name()
+    }
+
+    /// The raw payload bytes (the record without its header).
+    pub fn payload(&self) -> &'a [u8] {
+        self.payload
+    }
+
+    /// Byte offset of the record (its first sync byte) in the log.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Number of fields.
+    pub fn len(&self) -> usize {
+        self.format.fields().len()
+    }
+
+    /// True if the message has no fields.
+    pub fn is_empty(&self) -> bool {
+        self.format.fields().is_empty()
+    }
+
+    /// Decodes field `index`.
+    #[inline]
+    pub fn value(&self, index: usize) -> Option<Value<'a>> {
+        let field = self.format.fields().get(index)?;
+        decode(self.payload, field.ty(), field.offset())
+    }
+
+    /// Decodes the field with the given column name.
+    ///
+    /// This searches the column names. In a hot loop resolve the index once
+    /// with [`FormatDef::field_index`] and call [`value`](Self::value).
+    pub fn get(&self, name: &str) -> Option<Value<'a>> {
+        self.value(self.format.field_index(name)?)
+    }
+
+    /// Field `index` as `f64`. Scaled types are returned in physical units.
+    #[inline]
+    pub fn f64(&self, index: usize) -> Option<f64> {
+        self.value(index)?.as_f64()
+    }
+
+    /// Field `index` as `i64`, for integer fields.
+    #[inline]
+    pub fn i64(&self, index: usize) -> Option<i64> {
+        self.value(index)?.as_i64()
+    }
+
+    /// Field `index` as `u64`, for integer fields that are not negative.
+    #[inline]
+    pub fn u64(&self, index: usize) -> Option<u64> {
+        self.value(index)?.as_u64()
+    }
+
+    /// Field `index` as a string slice into the log buffer.
+    #[inline]
+    pub fn str(&self, index: usize) -> Option<&'a str> {
+        self.value(index)?.as_str()
+    }
+
+    /// Field `index` as the raw bytes of a string field.
+    #[inline]
+    pub fn bytes(&self, index: usize) -> Option<&'a [u8]> {
+        self.value(index)?.as_bytes()
+    }
+
+    /// The stored bytes of field `index`, exactly as they are in the log:
+    /// the full fixed width, no NUL trimming, no scaling.
+    ///
+    /// This is the way to read binary data that ArduPilot stores in string
+    /// fields. The `Data` column of the `FILE` message (format character
+    /// `Z`) holds a 64 byte chunk of a logged file, of which the first
+    /// `Length` bytes are valid; it may contain NUL bytes, so the string
+    /// accessors would cut it short.
+    pub fn raw_field(&self, index: usize) -> Option<&'a [u8]> {
+        let field = self.format.fields().get(index)?;
+        let end = field.offset().checked_add(field.ty().size())?;
+        self.payload.get(field.offset()..end)
+    }
+
+    /// Field `index` as an `i16` array.
+    pub fn i16_array(&self, index: usize) -> Option<I16Array<'a>> {
+        match self.value(index)? {
+            Value::I16Array(array) => Some(array),
+            _ => None,
+        }
+    }
+
+    /// Iterates over all fields with their decoded values.
+    pub fn values(&self) -> impl Iterator<Item = (&'f FieldDef, Option<Value<'a>>)> {
+        let payload = self.payload;
+        self.format
+            .fields()
+            .iter()
+            .map(move |field| (field, decode(payload, field.ty(), field.offset())))
+    }
+}
+
+#[inline]
+fn read<const N: usize>(payload: &[u8], offset: usize) -> Option<[u8; N]> {
+    payload.get(offset..offset.checked_add(N)?)?.try_into().ok()
+}
+
+#[inline]
+fn decode(payload: &[u8], ty: FieldType, offset: usize) -> Option<Value<'_>> {
+    Some(match ty {
+        FieldType::I8 => Value::Int(i64::from(i8::from_le_bytes(read(payload, offset)?))),
+        FieldType::U8 | FieldType::Mode => {
+            Value::UInt(u64::from(u8::from_le_bytes(read(payload, offset)?)))
+        }
+        FieldType::I16 => Value::Int(i64::from(i16::from_le_bytes(read(payload, offset)?))),
+        FieldType::U16 => Value::UInt(u64::from(u16::from_le_bytes(read(payload, offset)?))),
+        FieldType::I32 => Value::Int(i64::from(i32::from_le_bytes(read(payload, offset)?))),
+        FieldType::U32 => Value::UInt(u64::from(u32::from_le_bytes(read(payload, offset)?))),
+        FieldType::I64 => Value::Int(i64::from_le_bytes(read(payload, offset)?)),
+        FieldType::U64 => Value::UInt(u64::from_le_bytes(read(payload, offset)?)),
+        FieldType::F32 => Value::F32(f32::from_le_bytes(read(payload, offset)?)),
+        FieldType::F64 => Value::F64(f64::from_le_bytes(read(payload, offset)?)),
+        FieldType::F16 => Value::F32(half_to_f32(u16::from_le_bytes(read(payload, offset)?))),
+        // Dividing by 100 or 1e7 is more accurate than multiplying by 0.01
+        // or 1e-7, and it is what pymavlink does.
+        FieldType::CentiI16 => {
+            Value::F64(f64::from(i16::from_le_bytes(read(payload, offset)?)) / 100.0)
+        }
+        FieldType::CentiU16 => {
+            Value::F64(f64::from(u16::from_le_bytes(read(payload, offset)?)) / 100.0)
+        }
+        FieldType::CentiI32 => {
+            Value::F64(f64::from(i32::from_le_bytes(read(payload, offset)?)) / 100.0)
+        }
+        FieldType::CentiU32 => {
+            Value::F64(f64::from(u32::from_le_bytes(read(payload, offset)?)) / 100.0)
+        }
+        FieldType::LatLon => {
+            Value::F64(f64::from(i32::from_le_bytes(read(payload, offset)?)) / 1e7)
+        }
+        FieldType::Str4 | FieldType::Str16 | FieldType::Str64 => {
+            let raw = payload.get(offset..offset.checked_add(ty.size())?)?;
+            let text = trim_nul(raw);
+            match std::str::from_utf8(text) {
+                Ok(s) => Value::Str(s),
+                Err(_) => Value::Bytes(text),
+            }
+        }
+        FieldType::I16Array => {
+            Value::I16Array(I16Array(payload.get(offset..offset.checked_add(64)?)?))
+        }
+    })
+}
+
+/// Converts an IEEE 754 half precision bit pattern to `f32`.
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exponent = u32::from(bits >> 10) & 0x1f;
+    let fraction = u32::from(bits) & 0x3ff;
+    let out = match (exponent, fraction) {
+        (0, 0) => sign,
+        (0, _) => {
+            // Subnormal: shift the fraction up until its top bit is set.
+            let shift = fraction.leading_zeros() - 21;
+            let fraction = (fraction << shift) & 0x3ff;
+            let exponent = 113 - shift;
+            sign | (exponent << 23) | (fraction << 13)
+        }
+        (0x1f, _) => sign | 0x7f80_0000 | (fraction << 13),
+        _ => sign | ((exponent + 112) << 23) | (fraction << 13),
+    };
+    f32::from_bits(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_floats() {
+        assert_eq!(half_to_f32(0x0000), 0.0);
+        assert!(half_to_f32(0x8000).is_sign_negative());
+        assert_eq!(half_to_f32(0x3c00), 1.0);
+        assert_eq!(half_to_f32(0xc000), -2.0);
+        assert_eq!(half_to_f32(0x3555), 0.333_251_95);
+        assert_eq!(half_to_f32(0x7bff), 65504.0);
+        assert_eq!(half_to_f32(0x0400), 6.103_515_6e-5);
+        assert_eq!(half_to_f32(0x0001), 5.960_464_5e-8);
+        assert_eq!(half_to_f32(0x03ff), 1023.0 / 16_777_216.0);
+        assert_eq!(half_to_f32(0x7c00), f32::INFINITY);
+        assert_eq!(half_to_f32(0xfc00), f32::NEG_INFINITY);
+        assert!(half_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn short_payload_yields_none() {
+        let def = FormatDef::new(5, "T", "QfN", "A,B,C").unwrap();
+        let payload = [0u8; 10];
+        let record = Record::new(&payload, &def, 0);
+        assert_eq!(record.value(0), Some(Value::UInt(0)));
+        assert_eq!(record.value(1), None);
+        assert_eq!(record.value(2), None);
+        assert_eq!(record.value(3), None);
+        assert_eq!(record.get("Missing"), None);
+        assert_eq!(record.len(), 3);
+        assert!(!record.is_empty());
+    }
+
+    #[test]
+    fn value_conversions() {
+        assert_eq!(Value::Int(-3).as_f64(), Some(-3.0));
+        assert_eq!(Value::Int(-3).as_u64(), None);
+        assert_eq!(Value::Int(3).as_u64(), Some(3));
+        assert_eq!(Value::UInt(u64::MAX).as_i64(), None);
+        assert_eq!(Value::UInt(7).as_i64(), Some(7));
+        assert_eq!(Value::F32(1.5).as_f64(), Some(1.5));
+        assert_eq!(Value::F64(2.5).as_i64(), None);
+        assert_eq!(Value::Str("x").as_f64(), None);
+        assert_eq!(Value::Str("x").as_str(), Some("x"));
+        assert_eq!(Value::Str("x").as_bytes(), Some(&b"x"[..]));
+        assert_eq!(Value::Bytes(b"\xff").as_str(), None);
+        assert_eq!(Value::Bytes(b"\xff").as_bytes(), Some(&b"\xff"[..]));
+    }
+}

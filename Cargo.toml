@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/binlog-core", "crates/binlog-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Collin Craig"]
+repository = "https://github.com/CollinCraig/binlog-rs"
+keywords = ["ardupilot", "dataflash", "parser", "drone", "fft"]
+categories = ["parser-implementations", "command-line-utilities", "aerospace"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

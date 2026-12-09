@@ -286,6 +286,8 @@ pub fn error_code_name(subsystem: u64, code: u64) -> Option<&'static str> {
         // The code is the number of the mode that could not be entered.
         ("FLIGHT_MODE", _) => return Some("MODE_CHANGE_FAILED"),
         (name, 0) if is_failsafe(name) => Some("FAILSAFE_RESOLVED"),
+        // Fence errors encode active breaches as a bitmask. Zero resolved above.
+        ("FAILSAFE_FENCE", _) => Some("FAILSAFE_OCCURRED"),
         (name, 1) if is_failsafe(name) => Some("FAILSAFE_OCCURRED"),
         _ => None,
     };

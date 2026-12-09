@@ -806,3 +806,23 @@ fn triage_checks_and_strict_exit_codes() {
         .status
         .success());
 }
+
+#[test]
+fn fence_breach_masks_and_resolution() {
+    for code in [0, 1, 2, 3, 4, 8] {
+        let mut log = LogBuilder::new();
+        log.add_format(14, "ERR", "QBB", "TimeUS,Subsys,ECode")
+            .unwrap();
+        log.add_record(14, &[Val::UInt(100), Val::UInt(9), Val::UInt(code)])
+            .unwrap();
+        let file = TempFile::new("fence.bin", &log.finish());
+        let output = binlog(&["health", file.path(), "--strict", "--json"]);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["triage"]["timeline"],
+            if code == 0 { "pass" } else { "fail" }
+        );
+        assert_eq!(report["triage"]["events"][0]["code"], code);
+        assert_eq!(output.status.code(), Some(if code == 0 { 0 } else { 3 }));
+    }
+}

@@ -370,6 +370,11 @@ fn unit_and_multiplier_metadata() {
     assert_eq!(reader.units().count(), 5);
     assert_eq!(reader.multipliers().count(), 4);
 
+    assert_eq!(
+        reader.field_metadata(20, "Volt"),
+        Some((Some("V"), Some(1.0)))
+    );
+    assert_eq!(reader.field_metadata(20, "Missing"), None);
     let bat = reader.format(20).unwrap();
     assert_eq!(bat.unit_ids(), Some("s#vO"));
     assert_eq!(bat.mult_ids(), Some("F-0?"));
@@ -494,4 +499,37 @@ fn for_each_visits_every_record() {
     assert_eq!(stats.records_parsed, 27);
     assert_eq!(reader.position(), bytes.len());
     assert_eq!(stats, reader.stats());
+}
+
+#[test]
+fn redefinition_after_damage_preserves_decoded_values() {
+    let mut log = LogBuilder::new();
+    log.add_format(7, "OLD", "aq", "Axis,Count").unwrap();
+    log.add_record(7, &[Val::Array(&[-32768, 32767]), Val::Int(i64::MIN)])
+        .unwrap();
+    log.raw(&[1, 2, 3, 4]);
+    log.add_format(7, "NEW", "Eg", "Scale,Half").unwrap();
+    log.add_record(7, &[Val::UInt(u32::MAX.into()), Val::Float(-2.0)])
+        .unwrap();
+    let bytes = log.finish();
+    let mut reader = Reader::new(&bytes);
+    let mut seen = Vec::new();
+    while let Some(r) = reader.next_record() {
+        if r.type_id() == 7 {
+            seen.push((
+                r.format().serial(),
+                r.value(0).unwrap(),
+                r.value(1).unwrap(),
+            ));
+        }
+    }
+    assert_eq!(reader.stats().resync_bytes_skipped, 4);
+    let [(first, Value::I16Array(axis), Value::Int(i64::MIN)), (second, Value::F64(scale), Value::F32(-2.0))] =
+        seen.as_slice()
+    else {
+        panic!("{seen:?}")
+    };
+    assert_ne!(first, second);
+    assert_eq!((axis.get(0), axis.get(1)), (Some(-32768), Some(32767)));
+    assert!((scale - 42949672.95).abs() < 1e-8);
 }

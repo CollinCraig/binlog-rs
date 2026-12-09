@@ -193,6 +193,17 @@ impl<'a> Reader<'a> {
         self.mults.get(&id).copied()
     }
 
+    /// Resolves a named field in the current layout to its unit and raw
+    /// FMTU multiplier. Either dictionary entry may still be missing.
+    pub fn field_metadata(&self, type_id: u8, name: &str) -> Option<(Option<&str>, Option<f64>)> {
+        let format = self.format(type_id)?;
+        let index = format.field_index(name)?;
+        Some((
+            self.field_unit(format, index),
+            self.field_multiplier(format, index),
+        ))
+    }
+
     /// All unit ids and labels read so far.
     pub fn units(&self) -> impl Iterator<Item = (char, &str)> {
         self.units

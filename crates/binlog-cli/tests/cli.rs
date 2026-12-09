@@ -352,6 +352,7 @@ fn health_json_schema_and_chemistry_profiles() {
             "parse",
             "schema_version",
             "tool",
+            "triage",
             "verdicts",
             "vibration",
         ]
@@ -359,7 +360,7 @@ fn health_json_schema_and_chemistry_profiles() {
     assert_eq!(lipo["schema_version"], 1);
     assert_eq!(lipo["command"], "health");
     assert_eq!(keys(&lipo["verdicts"]), ["battery", "ekf", "vibration"]);
-    assert_eq!(lipo["overall"], "pass");
+    assert_eq!(lipo["overall"], "fail");
     assert_eq!(lipo["verdicts"]["vibration"], "pass");
     assert_eq!(lipo["verdicts"]["ekf"], "pass");
     assert_eq!(lipo["verdicts"]["battery"], "pass");
@@ -467,7 +468,7 @@ fn health_text() {
     assert!(output.status.success());
     let text = stdout(&output);
     for needle in [
-        "Overall:   PASS",
+        "Overall:   FAIL",
         "Vibration: PASS",
         "EKF:       PASS",
         "Battery:   PASS",
@@ -656,7 +657,7 @@ fn crash_logs_are_reported_not_fatal() {
     assert!((8619..=8621).contains(&records), "{records}");
 
     let health = json(&binlog(&["health", log.path(), "--json"]));
-    assert_eq!(health["overall"], "pass");
+    assert_eq!(health["overall"], "fail");
     assert_eq!(health["parse"]["clean"], false);
     assert!(stdout(&binlog(&["summary", log.path()])).contains("damaged"));
 
@@ -718,4 +719,90 @@ fn garbage_and_empty_files_never_panic() {
         let health = json(&binlog(&["health", log.path(), "--json"]));
         assert!(["no_data", "pass", "warn", "fail"].contains(&health["overall"].as_str().unwrap()));
     }
+}
+
+#[test]
+fn triage_checks_and_strict_exit_codes() {
+    for fault in [false, true] {
+        use Val::{Float, UInt};
+        let mut log = LogBuilder::new();
+        for (id, name, fmt, fields) in [
+            (1, "MAG", "Qfff", "TimeUS,MagX,MagY,MagZ"),
+            (2, "BAT", "Qff", "TimeUS,Curr,Volt"),
+            (3, "RCOU", "QHH", "TimeUS,C1,C2"),
+            (4, "XKF4", "QBB", "TimeUS,C,PI"),
+            (5, "ERR", "QBB", "TimeUS,Subsys,ECode"),
+            (6, "EV", "QB", "TimeUS,Id"),
+        ] {
+            log.add_format(id, name, fmt, fields).unwrap();
+        }
+        for i in 0..12 {
+            let t = i * 100_000;
+            let amps = i as f64;
+            log.add_record(
+                1,
+                &[
+                    UInt(t + 1000),
+                    Float(if fault { 300.0 + 20.0 * amps } else { 300.0 }),
+                    Float(0.0),
+                    Float(0.0),
+                ],
+            )
+            .unwrap();
+            log.add_record(
+                2,
+                &[
+                    UInt(t),
+                    Float(amps),
+                    Float(if fault && i == 8 { 11.0 } else { 16.0 }),
+                ],
+            )
+            .unwrap();
+            log.add_record(
+                3,
+                &[UInt(t), UInt(1500), UInt(if fault { 1980 } else { 1550 })],
+            )
+            .unwrap();
+            log.add_record(4, &[UInt(t), UInt(i % 2), UInt(u64::from(fault && i >= 8))])
+                .unwrap();
+        }
+        log.add_record(5, &[UInt(10), UInt(6), UInt(u64::from(fault))])
+            .unwrap();
+        log.add_record(6, &[UInt(20), UInt(if fault { 54 } else { 10 })])
+            .unwrap();
+        let file = TempFile::new("triage.bin", &log.finish());
+        let out = binlog(&["health", file.path(), "--cells", "4", "--json", "--strict"]);
+        assert_eq!(out.status.code(), Some(if fault { 3 } else { 0 }));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let triage = &report["triage"];
+        for (check, bad) in [
+            ("timeline", "fail"),
+            ("saturation", "warn"),
+            ("voltage_dips", "fail"),
+            ("compass", "warn"),
+        ] {
+            assert_eq!(triage[check], if fault { bad } else { "pass" }, "{check}");
+        }
+        assert_eq!(triage["paired_samples"], 12);
+        assert_eq!(
+            triage["events"].as_array().unwrap().len(),
+            if fault { 3 } else { 2 }
+        );
+        if fault {
+            assert_eq!(triage["events"][2]["previous_lane"], 0);
+        }
+    }
+    let mut log = LogBuilder::new();
+    log.add_format(1, "RCOU", "H", "C1").unwrap();
+    log.add_record(1, &[Val::UInt(1990)]).unwrap();
+    let warn = TempFile::new("warn.bin", &log.finish());
+    assert_eq!(
+        binlog(&["health", warn.path(), "--strict"]).status.code(),
+        Some(3)
+    );
+    assert!(binlog(&["health", warn.path()]).status.success());
+    let empty = TempFile::new("empty.bin", &[]);
+    assert!(binlog(&["health", empty.path(), "--strict"])
+        .status
+        .success());
 }

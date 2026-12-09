@@ -7,6 +7,7 @@
 
 pub mod battery;
 pub mod ekf;
+pub mod triage;
 pub mod vibration;
 
 use std::collections::BTreeMap;
@@ -94,6 +95,8 @@ pub struct HealthReport {
     pub ekf: EkfReport,
     /// Battery section.
     pub battery: BatteryReport,
+    /// Additional flight-test checks and supporting measurements.
+    pub triage: triage::Report,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -260,6 +263,7 @@ struct Collected {
     nkf: EkfCores,
     bat: BatterySeries,
     curr: BatterySeries,
+    triage: triage::Collector,
 }
 
 fn collect(reader: &mut Reader<'_>) -> Collected {
@@ -276,6 +280,7 @@ fn collect(reader: &mut Reader<'_>) -> Collected {
         if let Some(stamp) = stamp {
             out.time.add(stamp);
         }
+        out.triage.observe(&record, stamp);
         let stamp = stamp.unwrap_or(0);
         let float = |index: usize| record.f64(index).unwrap_or(f64::NAN);
         let optional = |index: Option<usize>| index.and_then(|i| record.f64(i)).unwrap_or(f64::NAN);
@@ -406,6 +411,7 @@ pub fn analyze(data: &[u8], path: &str, options: &HealthOptions) -> HealthReport
     };
     let battery = battery::analyze(series, &options.profile, options.cells, source, 0);
 
+    let triage = collected.triage.finish();
     let verdicts = Verdicts {
         vibration: vibration.verdict,
         ekf: ekf.verdict,
@@ -427,7 +433,12 @@ pub fn analyze(data: &[u8], path: &str, options: &HealthOptions) -> HealthReport
             vehicle: collected.vehicle.map(Vehicle::name),
             firmware: collected.firmware,
         },
-        overall: verdicts.vibration.max(verdicts.ekf).max(verdicts.battery),
+        overall: verdicts
+            .vibration
+            .max(verdicts.ekf)
+            .max(verdicts.battery)
+            .max(triage.worst()),
+        triage,
         verdicts,
         vibration,
         ekf,
@@ -456,6 +467,14 @@ pub fn render_text(report: &HealthReport) -> String {
         opt(report.flight.duration_s, 1, " s"),
         report.parse.records_parsed,
         crate::summary::parse_status(&report.parse)
+    );
+    let _ = writeln!(
+        out,
+        "Compass/current: {}   Timeline: {}   Voltage dips: {}   PWM saturation: {}",
+        report.triage.compass.label(),
+        report.triage.timeline.label(),
+        report.triage.voltage_dips.label(),
+        report.triage.saturation.label()
     );
     let _ = writeln!(out, "Overall:   {}", label(report.overall));
 

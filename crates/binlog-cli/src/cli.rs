@@ -25,7 +25,7 @@ binlog: fast reader for ArduPilot DataFlash (.bin) logs
 
 USAGE:
     binlog summary <file.bin> [--json]
-    binlog health  <file.bin> [--battery <profile>] [--cells <N>] [--json]
+    binlog health  <file.bin> [--battery <profile>] [--cells <N>] [--json] [--strict]
     binlog export  <file.bin> --type <TYPE[,TYPE...]> --format <csv|jsonl> [--output <path>]
 
 COMMANDS:
@@ -37,6 +37,7 @@ COMMANDS:
 
 OPTIONS:
     --json               Print the report as JSON (summary, health).
+    --strict             Exit 3 for any health warning or failure (including JSON).
     --battery <profile>  Battery limits: lipo, liion, lipo-4s, liion-4s-21700.
                          Default: lipo.
     --cells <N>          Cell count. Default: from the profile, else detected from
@@ -49,7 +50,7 @@ OPTIONS:
     -V, --version        Print the version.
 
 EXIT CODES:
-    0  success    1  input or output error    2  invalid command line
+    0  success    1  input or output error    2  invalid command line    3  strict health warning/failure
 ";
 
 /// A parsed command line.
@@ -68,6 +69,8 @@ pub enum Command {
         file: String,
         /// Battery profile and cell count.
         options: HealthOptions,
+        /// Return exit code 3 for warnings and failures.
+        strict: bool,
         /// Print JSON instead of text.
         json: bool,
     },
@@ -117,6 +120,7 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
     }
 
     let mut file: Option<String> = None;
+    let mut strict = false;
     let mut json = false;
     let mut battery: Option<String> = None;
     let mut cells: Option<String> = None;
@@ -133,7 +137,7 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
         };
         let allowed: &[&str] = match command.as_str() {
             "summary" => &["--json"],
-            "health" => &["--json", "--battery", "--cells"],
+            "health" => &["--strict", "--json", "--battery", "--cells"],
             _ => &["--type", "--format", "--output"],
         };
         match flag {
@@ -141,6 +145,8 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
             _ if flag.starts_with('-') && flag.len() > 1 && !allowed.contains(&flag) => {
                 return usage(format!("unknown option '{flag}' for '{command}'"));
             }
+            "--strict" if inline.is_none() => strict = true,
+            "--strict" => return usage("--strict takes no value"),
             "--json" => {
                 if inline.is_some() {
                     return usage("--json takes no value");
@@ -198,6 +204,7 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
             Ok(Command::Health {
                 file,
                 options: HealthOptions { profile, cells },
+                strict,
                 json,
             })
         }
@@ -297,6 +304,7 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
         Command::Health {
             file,
             options,
+            strict,
             json,
         } => {
             let Some(data) = read_log(&file, stderr) else {
@@ -310,7 +318,12 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
                     .write_all(health::render_text(&report).as_bytes())
                     .and_then(|()| stdout.flush())
             };
-            finish(result, stderr)
+            let status = finish(result, stderr);
+            if status == EXIT_OK && strict && report.overall >= crate::Verdict::Warn {
+                3
+            } else {
+                status
+            }
         }
         Command::Export {
             file,
@@ -416,11 +429,13 @@ mod tests {
         let Ok(Command::Health {
             file,
             options,
+            strict,
             json,
         }) = parse_line("health f.bin")
         else {
             panic!("expected a health command");
         };
+        assert!(!strict);
         assert_eq!((file.as_str(), json), ("f.bin", false));
         assert_eq!(options.profile.name, "lipo");
         assert_eq!(options.cells, None);

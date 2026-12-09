@@ -188,8 +188,17 @@ $ binlog export flight.bin --type IMU,VIBE --format jsonl --output imu_vibe.json
 ## Health checks
 
 Each subsystem gets a verdict: `pass`, `warn`, `fail` or `no_data`. The
-overall verdict is the worst of the three. Every limit that was applied is
-part of the JSON report.
+overall verdict includes the additional checks in the JSON `triage` object.
+Use `binlog health flight.bin --strict --json` to write the report and exit
+3 for any warning or failure. Pass and no-data reports exit 0. I/O errors
+exit 1 and invalid arguments exit 2.
+
+| Triage indicator | Evidence and thresholds |
+|---|---|
+| Compass interference | Pair primary MAG field magnitude with the closest primary BAT current (CURR fallback) within 250 ms. At least eight pairs and 1 A current standard deviation are required. Warn when absolute Pearson correlation reaches 0.8 and field standard deviation reaches 5% of its mean. Correlation alone cannot establish the source of interference. |
+| Error and failsafe timeline | Preserve ERR and EV codes, resolutions and timestamps. Report XKF4 and NKF4 primary index changes independently. Lane changes warn. Failsafe activation, crashes, parachute release and emergency motor stop fail. |
+| Voltage dips | Compare consecutive primary pack readings at most one second apart. Drops of 10% warn and 20% fail. Pack voltage alone cannot confirm a flight-controller brownout. |
+| Output saturation | Inspect RCOU C1 through C4 as candidate motor PWM channels, counting samples at or above 1950 us and reporting maximum simultaneous channel spread. Any ceiling hit warns. Interpret against the vehicle's actual output mapping and endpoints. |
 
 ### Vibration
 

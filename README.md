@@ -23,6 +23,15 @@ accelerometer FFT, EKF innovation checks and battery internal resistance.
 
 License: MIT.
 
+## Why this exists (and prior art)
+
+* For interactive plotting, use [MAVExplorer](https://ardupilot.org/mavproxy/docs/analysis/mavexp.html)
+  or [UAV Log Viewer](https://ardupilot.org/planner/docs/common-uavlogviewer.html), which also offers 3D flight replay.
+* For full DataFlash format coverage in Python, use the official [pymavlink](https://github.com/ArduPilot/pymavlink/blob/master/DFReader.py) library (`DFReader`).
+* For fast Rust indexing, `FMTU`/`UNIT`/`MULT` metadata, Parquet export, or Python and C bindings, see [Poholos/dflog](https://github.com/Poholos/dflog).
+* For Foxglove MCAP conversion, use [arducap](https://github.com/swarmis-us/arducap).
+* `binlog-rs` is for headless post-flight triage on a companion computer (such as a Raspberry Pi 5) or in CI. It combines zero-copy `&[u8]` parsing and `binlog health --json` in one standalone `#![forbid(unsafe_code)]` binary with no Python or GUI runtime. The health checks cover vibration (Welch FFT), EKF innovation ratios (`XKF4`/`NKF4`), and battery internal resistance (including a least-squares estimate).
+
 ## Contents
 
 * [Build](#build)

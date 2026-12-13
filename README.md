@@ -167,11 +167,16 @@ were skipped inside the file).
 
 Runs vibration, EKF, battery, and flight-triage checks in one pass over the
 log. In v0.2.0, `binlog health` prints an uppercase triage summary line
-(`PASS`, `WARN`, `FAIL`, or `NO_DATA`) and combined verdict alongside core
-`Overall:`:
+(`PASS`, `WARN`, `FAIL`, or `NO_DATA`), core `Overall:`, `Combined:`, and any
+triggering triage diagnostics (`  ! <reason>`). For example, on a minimal
+synthetic log with two `BAT` records dropping from 16.0 V to 14.4 V over
+100 ms (`--strict` exits `3`):
 
 ```text
-Compass/current: <VERDICT>   Timeline: <VERDICT>   Voltage dips: <VERDICT>   PWM saturation: <VERDICT>
+Compass/current: NO_DATA   Timeline: NO_DATA   Voltage dips: WARN   PWM saturation: NO_DATA
+Overall:   NO_DATA
+Combined:  WARN
+  ! voltage_dips: 10.00% dip_time_us=100000
 ```
 
 The subsystem output below is from the v0.1.0 run on the same simulated
@@ -264,8 +269,8 @@ Every check produces one of four verdicts: `no_data`, `pass`, `warn`, or
 core subsystems (`vibration`, `ekf`, `battery`), preserving v0.1.0 semantics.
 `combined` is the worst across core `overall` and the four `triage` indicators
 (`compass`, `timeline`, `voltage_dips`, `saturation`), and is the verdict
-graded by `--strict`. Every applied threshold for the core subsystems is
-included in the JSON report. Default battery and triage limits are author
+graded by `--strict`. Every applied threshold (core subsystems and `triage`)
+is included in the JSON report. Default battery and triage limits are author
 heuristics untuned across real hardware packs or airframes.
 
 ### Flight triage
@@ -278,7 +283,7 @@ The `triage` checks add four post-flight indicators rolled into `combined`
 | Compass interference (`compass`) | Pairs primary `MAG` (`I == 0`) field magnitude with the nearest non-negative (`>= 0 A`) primary `BAT` current (`CURR` fallback) within 250 ms. Needs at least 8 pairs, current std dev >= 1 A, and positive mean field magnitude (otherwise `no_data`). Warns when absolute Pearson correlation >= 0.8 and magnetic field std dev >= 5% of mean. | Correlation alone cannot establish the source of interference; negative current samples are ignored. |
 | Error and failsafe timeline (`timeline`) | Preserves `ERR` and `EV` codes, labels, and timestamps (`time_us`), plus independent `XKF4` and `NKF4` primary lane (`PI`) changes. Fails on `FAILSAFE_OCCURRED` (including any nonzero `FAILSAFE_FENCE` breach bitmask), `CRASH`, `LOSS_OF_CONTROL`, `EV` 51 (`PARACHUTE_RELEASED`), and `EV` 54 (`MOTORS_EMERGENCY_STOPPED`). Warns on lane changes, `MODE_CHANGE_FAILED` (including `FLIGHT_MODE` `ECode == 0`, since `ECode` is the mode number that failed to enter), `EV` 19 (`LOST_GPS`), `EV` 34 (`AUTOTUNE_FAILED`), `EV` 59 (`ROTOR_SPEED_BELOW_CRITICAL`), and other nonzero `ERR` codes. Other `ECode == 0` entries pass as resolved. | Only events logged in `ERR`, `EV`, `XKF4`, or `NKF4` are represented. |
 | Voltage dips (`voltage_dips`) | Compares consecutive primary `BAT` (`CURR` fallback) voltage readings above 0.5 V strictly increasing in time and at most 1 s apart (samples <= 0.5 V are ignored as implausible, matching the battery check). Drops >= 10% warn; drops >= 20% fail (fractions within one `f32` epsilon of 10% or 20% snap to the threshold). | Pack voltage alone cannot confirm a flight-controller brownout. |
-| Output saturation (`saturation`) | Inspects `RCOU` `C1` through `C4` values in `800..=2200` us on all vehicle types, counting samples with any channel >= 1950 us (`ceiling_samples`) and tracking the largest simultaneous spread (`max_spread_us`). Any ceiling hit warns. | Not gated on copter. On planes, rovers, or non-standard endpoints, inspect `verdicts` and individual `triage` keys in JSON rather than relying only on `--strict`. |
+| Output saturation (`saturation`) | Graded only when the `MSG` firmware banner identifies `copter` (other or unknown vehicles report `no_data`). Inspects `RCOU` `C1` through `C4` values in `800..=2200` us, counting samples with any channel >= 1950 us (`ceiling_samples`) and tracking the largest simultaneous spread (`max_spread_us`). Any ceiling hit warns. | Candidate motor channels only; interpret against the copter's actual output mapping and endpoints. |
 
 ### Vibration
 
@@ -502,6 +507,7 @@ example showing field types):
       {
         "time_us": 10,
         "source": "ERR",
+        "verdict": "fail",
         "code": 1,
         "subsystem": 6,
         "previous_lane": null,
@@ -510,6 +516,7 @@ example showing field types):
       {
         "time_us": 800000,
         "source": "XKF4",
+        "verdict": "warn",
         "code": 1,
         "subsystem": null,
         "previous_lane": 0,
@@ -521,7 +528,24 @@ example showing field types):
     "dip_time_us": 800000,
     "saturation": "warn",
     "ceiling_samples": 12,
-    "max_spread_us": 480
+    "max_spread_us": 480,
+    "reasons": [
+      "compass: correlation=0.9980 paired_samples=12",
+      "timeline: ERR FAILSAFE_BATT subsystem=6 code=1 FAILSAFE_OCCURRED time_us=10",
+      "voltage_dips: 31.25% dip_time_us=800000",
+      "saturation: ceiling_samples=12 max_spread_us=480"
+    ],
+    "thresholds": {
+      "pair_window_us": 250000,
+      "min_pairs": 8,
+      "min_current_std_a": 1.0,
+      "min_abs_correlation": 0.8,
+      "min_field_std_fraction": 0.05,
+      "dip_window_us": 1000000,
+      "drop_warn": 0.1,
+      "drop_fail": 0.2,
+      "ceiling_us": 1950
+    }
   }
 }
 ```
@@ -537,7 +561,8 @@ Notes for consumers:
   `triage.{compass, timeline, voltage_dips, saturation}` and is what `--strict`
   grades, so `combined` can be `warn` or `fail` even when `overall` and all
   three entries in `verdicts` are `pass`.
-* `reasons` lists what triggered a warning or failure in plain text.
+* `reasons` (on each core subsystem and on `triage`) lists what triggered a
+  warning or failure.
 * `t_peak_s` and `t_min_s` are seconds since boot (`TimeUS / 1e6`).
   `triage.events[].time_us` and `triage.dip_time_us` are boot microseconds
   (`dip_time_us` is `null` unless the worst voltage drop reaches 10%).

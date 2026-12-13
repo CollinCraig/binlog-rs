@@ -27,10 +27,12 @@ errors exit 1; invalid arguments exit 2).
     cargo build --release
 
 GitHub Actions runs these four checks on Ubuntu (.github/workflows/ci.yml).
-Tagged releases (`v*`) build prebuilt binaries and SHA256SUMS.txt for Linux
-(aarch64/x86_64 musl), macOS (aarch64), and Windows (x86_64) via
-.github/workflows/release.yml. The automated tests use synthetic data;
-real-aircraft .bin files and hardware logs require separate validation.
+Numeric `vX.Y.Z` tags run .github/workflows/release.yml to test, build four
+target archives (aarch64/x86_64 Linux musl, aarch64 macOS, x86_64 Windows),
+verify matching `binlog --version` output, write SHA256SUMS.txt, and create a
+draft GitHub Release for separate publication. The automated tests use
+synthetic data; real-aircraft .bin files and hardware logs require separate
+validation.
 
 ## Repository
 

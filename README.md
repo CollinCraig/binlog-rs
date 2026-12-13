@@ -273,9 +273,10 @@ subsystems (`vibration`, `ekf`, `battery`). `combined` is the worst across
 numeric grading thresholds for each core subsystem and for `triage` are
 included in the JSON report (sample-validity filters such as `Volt > 0.5 V`,
 `Curr >= 0 A`, and `RCOU` `800..=2200` us are not serialized in `thresholds`).
-Vibration (`30`/`60` m/s/s) and EKF (`0.5`/`1.0`) limits follow ArduPilot
-guidance; default battery and triage limits are author heuristics untuned
-across real hardware packs or airframes.
+Vibration (`30`/`60` m/s/s) and the EKF `1.0` rejection boundary follow
+ArduPilot documentation; the `0.5` EKF warning threshold and default battery
+and triage limits are author heuristics untuned across real hardware packs or
+airframes.
 
 ### Flight triage
 
@@ -534,7 +535,7 @@ The `combined` and `triage` fields added in v0.2.0 have the following shape
     "max_spread_us": 480,
     "reasons": [
       "compass: correlation=0.9980 paired_samples=12",
-      "timeline: ERR FAILSAFE_BATT subsystem=6 code=1 FAILSAFE_OCCURRED time_us=10",
+      "timeline: ERR FAILSAFE_BATT subsystem=6 code=1 FAILSAFE_OCCURRED time_us=10 (+1 more)",
       "voltage_dips: 31.25% dip_time_us=800000",
       "saturation: ceiling_samples=12 max_spread_us=480"
     ],
@@ -565,7 +566,8 @@ Notes for consumers:
   three entries in `verdicts` are `pass`. Both `combined` and `triage` are
   present starting in v0.2.0 (`schema_version: 1`).
 * `reasons` (on each core subsystem and on `triage`) lists what triggered a
-  warning or failure.
+  warning or failure. In `triage.events[]`, `code` holds `ERR.ECode`, `EV.Id`,
+  or the new primary EKF lane (`PI`), depending on `source`.
 * `t_peak_s` and `t_min_s` are seconds since boot (`TimeUS / 1e6`).
   `triage.events[].time_us` and `triage.dip_time_us` are boot microseconds
   (`dip_time_us` is `null` unless the worst voltage drop reaches 10%).
@@ -722,8 +724,9 @@ throughout.
 
 `#![forbid(unsafe_code)]` is enforced in every crate root and in the workspace
 lint table, so it cannot be overridden with `#[allow]`. Log files are read into
-memory with `std::fs::read` rather than memory mapping, so peak RAM is roughly
-the log file size plus any series collected by `binlog health` (comfortable for
+memory without memory mapping (`std::fs::read` for `summary` and `health`,
+`File::read_to_end` for `export`), so peak RAM is roughly the log file size
+plus any series collected by `binlog health` (comfortable for
 tens-of-megabytes flight logs on a multi-gigabyte companion computer, but not
 intended for multi-gigabyte logs on low-RAM boards).
 
@@ -883,15 +886,16 @@ cargo doc --workspace --no-deps
 ```
 
 Release binary builds (`.github/workflows/release.yml`) run only on numeric
-`vX.Y.Z` tags (`v[0-9]+.[0-9]+.[0-9]+`). Each runner tests and builds
-`--locked --release --bin binlog` for its target (`aarch64-unknown-linux-musl`,
-`x86_64-unknown-linux-musl`, `aarch64-apple-darwin`,
-`x86_64-pc-windows-msvc`), verifies that `binlog --version` matches the tag,
-and archives the binary with `LICENSE`. The `draft` job writes
-`SHA256SUMS.txt` over those four archives and creates a draft GitHub Release
-(`--verify-tag --draft`); publishing the release is a separate step. Linux
-musl, macOS arm64, and hosted GitHub Actions draft-creation steps have not yet
-run on GitHub's runners.
+`vX.Y.Z` tags (`v[0-9]+.[0-9]+.[0-9]+`). Each runner runs
+`cargo test --locked --workspace --target <target>` and
+`cargo build --locked --release --bin binlog --target <target>` for one of four
+targets (`aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl`,
+`aarch64-apple-darwin`, `x86_64-pc-windows-msvc`), verifies that
+`binlog --version` matches the tag, and archives the binary with `LICENSE`. The
+`draft` job writes `SHA256SUMS.txt` over those four archives and creates a
+draft GitHub Release (`--verify-tag --draft`); publishing the release is a
+separate step. Linux musl, macOS arm64, and hosted GitHub Actions
+draft-creation steps have not yet run on GitHub's runners.
 
 ## License
 

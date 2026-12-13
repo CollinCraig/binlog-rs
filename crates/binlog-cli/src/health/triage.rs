@@ -129,7 +129,7 @@ impl Collector {
                                 * integer_scale(r.format(), r.format().field_index(name)?),
                         )
                     };
-                    if let Some(v) = scaled("Volt").filter(|v| *v >= 0.0) {
+                    if let Some(v) = scaled("Volt").filter(|v| *v > 0.5) {
                         self.voltage[source].push((t, v));
                     }
                     if let Some(i) = scaled("Curr").filter(|v| *v >= 0.0) {
@@ -173,7 +173,7 @@ impl Collector {
             .windows(2)
             .filter_map(|pair| {
                 let [(a, v), (b, w)] = [pair[0], pair[1]];
-                (v > 0.0 && b > a && b - a <= 1_000_000).then(|| {
+                (b > a && b - a <= 1_000_000).then(|| {
                     let drop = ((v - w) / v).max(0.0);
                     let fraction = [0.10, 0.20]
                         .into_iter()

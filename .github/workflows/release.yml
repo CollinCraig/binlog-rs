@@ -29,14 +29,14 @@ jobs:
           cd target/${{ matrix.target }}/release
           version=$(./binlog --version)
           test "$version" = "binlog ${GITHUB_REF_NAME#v}"
-          tar czf "$GITHUB_WORKSPACE/binlog-${{ matrix.target }}.tar.gz" binlog
+          tar czf "$GITHUB_WORKSPACE/binlog-${{ matrix.target }}.tar.gz" binlog -C "$GITHUB_WORKSPACE" LICENSE
       - if: runner.os == 'Windows'
         run: |
           $exe = 'target/${{ matrix.target }}/release/binlog.exe'
           $version = & $exe --version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ($version -cne "binlog $($env:GITHUB_REF_NAME.Substring(1))") { exit 1 }
-          Compress-Archive $exe binlog-${{ matrix.target }}.zip
+          Compress-Archive -Path $exe,LICENSE -DestinationPath binlog-${{ matrix.target }}.zip
       - uses: actions/upload-artifact@v4
         with:
           name: binlog-${{ matrix.target }}

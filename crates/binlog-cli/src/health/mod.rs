@@ -471,10 +471,10 @@ pub fn render_text(report: &HealthReport) -> String {
     let _ = writeln!(
         out,
         "Compass/current: {}   Timeline: {}   Voltage dips: {}   PWM saturation: {}",
-        report.triage.compass.label(),
-        report.triage.timeline.label(),
-        report.triage.voltage_dips.label(),
-        report.triage.saturation.label()
+        label(report.triage.compass),
+        label(report.triage.timeline),
+        label(report.triage.voltage_dips),
+        label(report.triage.saturation)
     );
     let _ = writeln!(out, "Overall:   {}", label(report.overall));
 

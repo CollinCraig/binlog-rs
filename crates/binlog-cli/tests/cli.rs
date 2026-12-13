@@ -796,10 +796,9 @@ fn triage_checks_and_strict_exit_codes() {
     log.add_format(1, "RCOU", "H", "C1").unwrap();
     log.add_record(1, &[Val::UInt(1990)]).unwrap();
     let warn = TempFile::new("warn.bin", &log.finish());
-    assert_eq!(
-        binlog(&["health", warn.path(), "--strict"]).status.code(),
-        Some(3)
-    );
+    let text = binlog(&["health", warn.path(), "--strict"]);
+    assert_eq!(text.status.code(), Some(3));
+    assert!(stdout(&text).contains("PWM saturation: WARN"));
     assert!(binlog(&["health", warn.path()]).status.success());
     let empty = TempFile::new("empty.bin", &[]);
     assert!(binlog(&["health", empty.path(), "--strict"])
@@ -838,6 +837,9 @@ fn fence_breach_masks_and_resolution() {
 #[test]
 fn voltage_dip_boundaries() {
     for (volts, elapsed, expected) in [
+        (0.0, 100_000, "no_data"),
+        (0.5, 100_000, "no_data"),
+        (0.51, 100_000, "fail"),
         (10.81, 1_000_000, "pass"),
         (10.8, 1_000_000, "warn"),
         (9.61, 1_000_000, "warn"),

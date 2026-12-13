@@ -169,8 +169,8 @@ Runs vibration, EKF, battery, and flight-triage checks in one pass over the
 log. In v0.2.0, `binlog health` prints an uppercase triage summary line
 (`PASS`, `WARN`, `FAIL`, or `NO_DATA`), core `Overall:`, `Combined:`, and any
 triggering triage diagnostics (`  ! <reason>`). For example, on a minimal
-synthetic log with two `BAT` records dropping from 16.0 V to 14.4 V over
-100 ms (`--strict` exits `3`):
+synthetic log with two `BAT` records at `TimeUS` `0` and `100000` us dropping
+from 16.0 V to 14.4 V (`--strict` exits `3`):
 
 ```text
 Compass/current: NO_DATA   Timeline: NO_DATA   Voltage dips: WARN   PWM saturation: NO_DATA
@@ -221,11 +221,12 @@ Options:
 * `--battery lipo|liion|lipo-4s|liion-4s-21700` selects chemistry limits
   (default `lipo`). The `-4s` profiles fix the cell count at 4.
 * `--cells N` overrides the cell count (`1` to `32`). Without `--cells` or a
-  fixed-count profile, the count is detected from the highest pack voltage as
-  `ceil(max_v / 4.25 - 1e-9)` clamped to `1..=64` (defaulting to `4` if no
-  positive finite voltage exists). Because a partially charged pack is
-  ambiguous (for example, 21.0 V fits both a full 5S pack and a low 6S pack)
-  and shifts every per-cell limit, pass `--cells` explicitly in CI.
+  fixed-count profile, the count is detected from the highest valid pack
+  voltage (`> 0.5 V`) as `ceil(max_v / 4.25 - 1e-9)` clamped to `1..=64`; logs
+  with fewer than 10 valid battery samples report `"verdict": "no_data"` and
+  `"cells": null`. Because a partially charged pack is ambiguous (for example,
+  21.0 V fits both a full 5S pack and a low 6S pack) and shifts every per-cell
+  limit, pass `--cells` explicitly in CI.
 * `--json` prints the versioned JSON report described in
   [JSON output](#json-output).
 * `--strict` prints the report normally (text or JSON), then exits `3` if
@@ -269,9 +270,11 @@ Every check produces one of four verdicts: `no_data`, `pass`, `warn`, or
 core subsystems (`vibration`, `ekf`, `battery`), preserving v0.1.0 semantics.
 `combined` is the worst across core `overall` and the four `triage` indicators
 (`compass`, `timeline`, `voltage_dips`, `saturation`), and is the verdict
-graded by `--strict`. Every applied threshold (core subsystems and `triage`)
-is included in the JSON report. Default battery and triage limits are author
-heuristics untuned across real hardware packs or airframes.
+graded by `--strict`. The numeric grading thresholds for each core subsystem and for `triage` are
+included in the JSON report (sample-validity filters such as `Volt > 0.5 V`,
+`Curr >= 0 A`, and `RCOU` `800..=2200` us are not serialized in `thresholds`).
+Default battery and triage limits are author heuristics untuned across real
+hardware packs or airframes.
 
 ### Flight triage
 
@@ -420,8 +423,8 @@ Top-level keys: `schema_version`, `tool`, `command`, `file`, `parse`,
 and `triage`.
 
 Core subsystem example (values from the v0.1.0 SITL run; common `tool`, `file`,
-and `parse` envelope fields shown above are elided, and see the `triage`
-schema below):
+and `parse` envelope fields shown above are elided, and v0.2.0's `combined`
+and `triage` fields are shown in the synthetic example below):
 
 ```json
 {
@@ -435,7 +438,6 @@ schema below):
     "vehicle": "copter", "firmware": "ArduCopter V4.8.0-dev (44d4d68b)"
   },
   "overall": "pass",
-  "combined": "pass",
   "verdicts": { "vibration": "pass", "ekf": "pass", "battery": "pass" },
   "vibration": {
     "verdict": "pass", "reasons": [],
@@ -493,11 +495,12 @@ schema below):
 }
 ```
 
-The `triage` object added in v0.2.0 has the following fields (synthetic
-example showing field types):
+The `combined` and `triage` fields added in v0.2.0 have the following shape
+(synthetic example showing field types):
 
 ```json
 {
+  "combined": "fail",
   "triage": {
     "compass": "warn",
     "correlation": 0.998,
@@ -615,7 +618,11 @@ fn main() -> std::io::Result<()> {
     let mut lowest: Option<f64> = None;
     while let Some(record) = reader.next_record() {
         if record.name() == "BAT" {
-            if let Some(volt) = record.get("Volt").and_then(|v| v.as_f64()) {
+            if let Some(volt) = record
+                .get("Volt")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+            {
                 lowest = Some(lowest.map_or(volt, |min| min.min(volt)));
             }
         }
@@ -627,7 +634,7 @@ fn main() -> std::io::Result<()> {
             stats.records_parsed, stats.resync_bytes_skipped
         ),
         None => println!(
-            "no BAT.Volt records, {} records, {} bytes skipped",
+            "no finite BAT.Volt records, {} records, {} bytes skipped",
             stats.records_parsed, stats.resync_bytes_skipped
         ),
     }

@@ -21,7 +21,7 @@ jobs:
           targets: ${{ matrix.target }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --target ${{ matrix.target }}
       - run: cargo build --locked --release --bin binlog --target ${{ matrix.target }}
       - if: runner.os != 'Windows'
         shell: bash

@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 
 use crate::export::{export, ExportError, ExportFormat};
 use crate::health::battery::{BatteryProfile, PROFILE_NAMES};
@@ -15,7 +15,8 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_FAILURE: u8 = 1;
 /// Exit code for a command line that could not be understood.
 pub const EXIT_USAGE: u8 = 2;
-const EXIT_STRICT: u8 = 3;
+/// Exit code when `--strict` sees a `combined` warning or failure.
+pub const EXIT_STRICT: u8 = 3;
 
 /// Buffer size of the export writer.
 const OUTPUT_BUFFER: usize = 256 * 1024;
@@ -46,7 +47,8 @@ OPTIONS:
     --type <TYPES>       Message types to export, comma separated (for example
                          BAT or IMU,VIBE). CSV takes exactly one type.
     --format <FORMAT>    csv or jsonl.
-    --output <path>      Write the export to a file instead of standard output.
+    --output <path>      Write the export to a file instead of standard output
+                         (must be a different file from the input log).
     -h, --help           Print this help.
     -V, --version        Print the version.
 
@@ -70,7 +72,7 @@ pub enum Command {
         file: String,
         /// Battery profile and cell count.
         options: HealthOptions,
-        /// Return exit code 3 for warnings and failures.
+        /// Return exit code 3 when `combined` warns or fails.
         strict: bool,
         /// Print JSON instead of text.
         json: bool,
@@ -251,6 +253,51 @@ fn read_log(path: &str, stderr: &mut dyn Write) -> Option<Vec<u8>> {
     }
 }
 
+fn read_export_input(path: &str, _to_file: bool) -> io::Result<(File, Vec<u8>)> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    if _to_file {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ only. Keep this handle alive while opening the
+        // destination so Windows rejects writes through any alias.
+        options.share_mode(1);
+    }
+    let mut input = options.open(path)?;
+    let mut data = Vec::new();
+    input.read_to_end(&mut data)?;
+    Ok((input, data))
+}
+
+// None denotes a confirmed input alias.
+fn open_export_output(_input: &File, path: &str) -> io::Result<Option<File>> {
+    #[cfg(not(any(unix, windows)))]
+    return File::create_new(path).map(Some);
+
+    #[cfg(any(unix, windows))]
+    {
+        // Check and truncate the same open handle, never reopen by name.
+        let output = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let dest = output.metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src = _input.metadata()?;
+            if (src.dev(), src.ino()) == (dest.dev(), dest.ino()) {
+                return Ok(None);
+            }
+        }
+        if dest.is_file() {
+            output.set_len(0)?;
+        }
+        Ok(Some(output))
+    }
+}
+
 /// Writes to standard output. A closed pipe (`binlog ... | head`) is a
 /// normal way for the reader to stop and counts as success.
 fn finish(result: io::Result<()>, stderr: &mut dyn Write) -> u8 {
@@ -332,17 +379,32 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
             format,
             output,
         } => {
-            let Some(data) = read_log(&file, stderr) else {
-                return EXIT_FAILURE;
+            let (input, data) = match read_export_input(&file, output.is_some()) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = writeln!(stderr, "binlog: cannot read {file}: {err}");
+                    return EXIT_FAILURE;
+                }
             };
             let result = match &output {
-                Some(path) => match File::create(path) {
-                    Ok(handle) => {
+                Some(path) => match open_export_output(&input, path) {
+                    Ok(Some(handle)) => {
                         let mut writer = BufWriter::with_capacity(OUTPUT_BUFFER, handle);
                         export(&data, &types, format, &mut writer)
                     }
-                    Err(err) => {
-                        let _ = writeln!(stderr, "binlog: cannot create {path}: {err}");
+                    failure => {
+                        // Canonical names refine diagnostics only. On Windows a
+                        // sharing violation can also mean an unrelated lock.
+                        let same = failure.is_ok()
+                            || matches!(
+                                (std::fs::canonicalize(&file), std::fs::canonicalize(path)),
+                                (Ok(src), Ok(dst)) if src == dst
+                            );
+                        if same {
+                            let _ = writeln!(stderr, "binlog: --output path points to the input file; input and output must be different files");
+                        } else if let Err(err) = failure {
+                            let _ = writeln!(stderr, "binlog: cannot create {path}: {err}");
+                        }
                         return EXIT_FAILURE;
                     }
                 },
@@ -577,6 +639,7 @@ mod tests {
             "--type",
             "--format",
             "--output",
+            "must be a different file from the input log",
             "--json",
             "--strict",
         ] {

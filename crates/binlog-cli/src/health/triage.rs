@@ -1,4 +1,4 @@
-//! Additional flight-test indicators. All timestamps are boot microseconds.
+//! Additional post-flight triage indicators. All timestamps are boot microseconds.
 use super::integer_scale;
 use crate::names::{error_code_name, error_subsystem_name, event_name, Vehicle};
 use crate::Verdict;
@@ -43,7 +43,7 @@ pub struct Event {
     label: Option<&'static str>,
 }
 
-/// Indicators and measurements used by strict mode.
+/// Post-flight triage indicators, reasons, and thresholds (folded into `combined`).
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
     /// Field-strength versus current correlation.
@@ -78,7 +78,7 @@ pub(super) struct Collector {
     mag: Vec<(u64, f64)>,
     current: [Vec<(u64, f64)>; 2],
     voltage: [Vec<(u64, f64)>; 2],
-    lanes: [Vec<(Option<u64>, i64)>; 2],
+    lanes: [Vec<(u64, i64)>; 2],
     events: Vec<Event>,
     spread: Option<u64>,
     ceiling: usize,
@@ -127,7 +127,10 @@ impl Collector {
                 }
             }
             "XKF4" | "NKF4" => {
-                if let Some(lane) = r.get("PI").and_then(|v| v.as_i64()).filter(|v| *v >= 0) {
+                if let (Some(time), Some(lane)) = (
+                    time,
+                    r.get("PI").and_then(|v| v.as_i64()).filter(|v| *v >= 0),
+                ) {
                     let slot = usize::from(r.name() == "NKF4");
                     self.lanes[slot].push((time, lane));
                 }
@@ -136,7 +139,10 @@ impl Collector {
                 if let (Some(t), Some(x), Some(y), Some(z)) =
                     (time, number("MagX"), number("MagY"), number("MagZ"))
                 {
-                    self.mag.push((t, x.hypot(y).hypot(z)));
+                    let field = x.hypot(y).hypot(z);
+                    if field.is_finite() {
+                        self.mag.push((t, field));
+                    }
                 }
             }
             "BAT" | "CURR"
@@ -195,7 +201,7 @@ impl Collector {
                 let previous = pair[0].1;
                 if code != previous {
                     self.events.push(Event {
-                        time_us,
+                        time_us: Some(time_us),
                         source,
                         verdict: Verdict::Warn,
                         code,
@@ -237,7 +243,8 @@ impl Collector {
                 })
             })
             .max_by(|x, y| x.0.total_cmp(&y.0));
-        self.events.sort_by_key(|e| e.time_us);
+        self.events
+            .sort_by_key(|e| (e.time_us.is_none(), e.time_us));
         let mut reasons = Vec::new();
         if let Some(r) = correlation.filter(|_| compass >= Verdict::Warn) {
             reasons.push(format!(
@@ -245,7 +252,11 @@ impl Collector {
                 pairs.len()
             ));
         }
-        if let Some(event) = self.events.iter().max_by_key(|e| e.verdict) {
+        if let Some(event) = self
+            .events
+            .iter()
+            .min_by_key(|e| std::cmp::Reverse(e.verdict))
+        {
             timeline = event.verdict;
             if timeline >= Verdict::Warn {
                 let mut reason = format!("timeline: {}", event.source);
@@ -267,6 +278,15 @@ impl Collector {
                 );
                 if let Some(t) = event.time_us {
                     let _ = write!(reason, " time_us={t}");
+                }
+                let extra = self
+                    .events
+                    .iter()
+                    .filter(|e| e.verdict >= Verdict::Warn)
+                    .count()
+                    - 1;
+                if extra > 0 {
+                    let _ = write!(reason, " (+{extra} more)");
                 }
                 reasons.push(reason);
             }
@@ -334,13 +354,20 @@ fn interference(pairs: &[(f64, f64)]) -> (Verdict, Option<f64>) {
         bb += b * b;
         ib += i * b;
     }
-    if (ii / n).sqrt() < LIMITS.min_current_std_a || mean_b <= 0.0 {
+    if ![mean_i, mean_b, ii, bb, ib].into_iter().all(f64::is_finite)
+        || (ii / n).sqrt() < LIMITS.min_current_std_a
+        || mean_b <= 0.0
+    {
         return (Verdict::NoData, None);
     }
     if bb == 0.0 {
         return (Verdict::Pass, None);
     }
-    let r = (ib / (ii * bb).sqrt()).clamp(-1.0, 1.0);
+    let r = ib / ii.sqrt() / bb.sqrt();
+    if !r.is_finite() {
+        return (Verdict::NoData, None);
+    }
+    let r = r.clamp(-1.0, 1.0);
     let grade = if r.abs() >= LIMITS.min_abs_correlation
         && (bb / n).sqrt() >= LIMITS.min_field_std_fraction * mean_b
     {

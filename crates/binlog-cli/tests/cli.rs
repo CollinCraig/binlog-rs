@@ -466,11 +466,17 @@ fn assert_battery_failsafe(report: &Value) {
     assert_eq!(report["overall"], "pass");
     assert_eq!(report["combined"], "fail");
     assert_eq!(report["triage"]["timeline"], "fail");
-    let event = &report["triage"]["events"][1];
-    assert_eq!(event["source"], "ERR");
-    assert_eq!(event["subsystem"], 6);
-    assert_eq!(event["code"], 1);
-    assert_eq!(event["time_us"], 20_000_000);
+    let event = report["triage"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| {
+            e["source"] == "ERR"
+                && e["subsystem"] == 6
+                && e["code"] == 1
+                && e["time_us"] == 20_000_000
+        })
+        .expect("battery failsafe");
     assert_eq!(event["label"], "FAILSAFE_OCCURRED");
 }
 
@@ -553,7 +559,7 @@ fn export_csv_and_jsonl() {
 #[test]
 fn export_to_a_file() {
     let log = TempFile::new("flight.bin", &flight_log());
-    let out = TempFile::new("vibe.csv", b"");
+    let out = TempFile::new("vibe.csv", &vec![b'x'; 32_768]);
     let output = binlog(&[
         "export",
         log.path(),
@@ -574,6 +580,76 @@ fn export_to_a_file() {
         Some("TimeUS,IMU,VibeX,VibeY,VibeZ,Clip")
     );
     assert_eq!(text.lines().nth(1), Some("5000000,0,3,4,8.5,0"));
+}
+
+fn assert_alias_rejected(input: &TempFile, alias: &std::path::Path, original: &[u8]) {
+    for format in ["csv", "jsonl"] {
+        let out = binlog(&[
+            "export",
+            input.path(),
+            "--type",
+            "BAT",
+            "--format",
+            format,
+            "--output",
+            alias.to_str().unwrap(),
+        ]);
+        assert_eq!(std::fs::read(input.path()).unwrap(), original);
+        assert_eq!(std::fs::read(alias).unwrap(), original);
+        assert_eq!(out.status.code(), Some(1));
+        let message = stderr(&out);
+        if cfg!(windows) && alias != input.0 {
+            assert!(
+                message.contains("cannot create")
+                    || message.contains("input and output must be different files"),
+                "{message}"
+            );
+        } else {
+            assert!(
+                message.contains("input and output must be different files"),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn export_rejects_input_and_aliases_before_truncation() {
+    let original = flight_log();
+    let input = TempFile::new("alias.bin", &original);
+    assert_alias_rejected(&input, &input.0, &original);
+    let dir = input.0.parent().unwrap();
+    let name = input.0.file_name().unwrap();
+    assert_alias_rejected(&input, &dir.join(".").join(name), &original);
+    let upper = dir.join(name.to_str().unwrap().to_ascii_uppercase());
+    if upper.exists() {
+        assert_alias_rejected(&input, &upper, &original);
+    }
+    let hard = input.0.with_extension("hard");
+    std::fs::hard_link(&input.0, &hard).unwrap();
+    let hard = TempFile(hard);
+    assert_alias_rejected(&input, &hard.0, &original);
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn export_rejects_symlink_to_input() {
+    let original = flight_log();
+    let input = TempFile::new("link.bin", &original);
+    let link = input.0.with_extension("sym");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&input.0, &link).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file(&input.0, &link) {
+        if e.raw_os_error() == Some(1314) {
+            eprintln!("symlink privilege unavailable");
+            return;
+        }
+        panic!("{e}");
+    }
+    let link = TempFile(link);
+    assert_alias_rejected(&input, &link.0, &original);
+    assert_alias_rejected(&link, &input.0, &original);
 }
 
 #[test]
@@ -821,6 +897,7 @@ fn triage_checks_and_strict_exit_codes() {
         if fault {
             let text = stdout(&binlog(&["health", file.path()]));
             for needle in [
+                "time_us=10 (+2 more)",
                 "correlation=1.0000 paired_samples=12",
                 "31.25% dip_time_us=800000",
                 "ceiling_samples=12 max_spread_us=480",
@@ -859,6 +936,11 @@ fn fence_breach_masks_and_resolution() {
         assert_eq!(
             report["triage"]["timeline"],
             if code == 0 { "pass" } else { "fail" }
+        );
+        let summary = json(&binlog(&["summary", file.path(), "--json"]));
+        assert_eq!(
+            summary["errors"][0]["code_name"],
+            report["triage"]["events"][0]["label"]
         );
         assert_eq!(report["triage"]["events"][0]["code"], code);
         assert_eq!(
@@ -969,6 +1051,79 @@ fn isolated_timeline_grades() {
         assert_eq!(r["triage"]["timeline"], grade);
         assert_eq!(r["triage"]["events"][0]["label"], label);
         assert_eq!(r["triage"]["events"][0]["verdict"], grade);
+    }
+}
+
+#[test]
+fn timeline_prefers_timed_failures_and_counts_only_triggers() {
+    use Val::UInt;
+    let mut log = LogBuilder::new();
+    log.add_format(1, "EV", "B", "Id").unwrap();
+    log.add_record(1, &[UInt(54)]).unwrap();
+    log.add_format(2, "ERR", "QBB", "TimeUS,Subsys,ECode")
+        .unwrap();
+    for (time, code) in [(30, 0), (20, 1), (10, 1)] {
+        log.add_record(2, &[UInt(time), UInt(6), UInt(code)])
+            .unwrap();
+    }
+    let report = strict(log, "fail");
+    let triage = &report["triage"];
+    assert_eq!(triage["events"].as_array().unwrap().len(), 4);
+    assert_eq!(triage["events"][3]["source"], "EV");
+    assert!(triage["events"][3]["time_us"].is_null());
+    assert!(triage["reasons"][0]
+        .as_str()
+        .unwrap()
+        .ends_with("time_us=10 (+2 more)"));
+}
+
+#[test]
+fn untimed_lanes_cannot_create_switches() {
+    use Val::UInt;
+    for (lane, grade) in [(0, "pass"), (1, "warn")] {
+        let mut log = LogBuilder::new();
+        log.add_format(1, "XKF4", "QB", "TimeUS,PI").unwrap();
+        log.add_record(1, &[UInt(100), UInt(0)]).unwrap();
+        log.add_format(1, "XKF4", "B", "PI").unwrap();
+        log.add_record(1, &[UInt(1)]).unwrap();
+        log.add_format(1, "XKF4", "QB", "TimeUS,PI").unwrap();
+        log.add_record(1, &[UInt(200), UInt(lane)]).unwrap();
+        let report = strict(log, grade);
+        let events = report["triage"]["events"].as_array().unwrap();
+        assert_eq!(events.len() as u64, lane);
+        if lane == 1 {
+            assert_eq!(events[0]["time_us"], 200);
+        }
+    }
+}
+
+#[test]
+fn compass_rejects_overflow_without_losing_finite_correlations() {
+    use Val::{Float, UInt};
+    for (scale, grade) in [
+        (1.0, "warn"),
+        (5e153, "warn"),
+        (1e155, "no_data"),
+        (1.5e308, "no_data"),
+    ] {
+        let mut log = LogBuilder::new();
+        log.add_format(1, "MAG", "Qddd", "TimeUS,MagX,MagY,MagZ")
+            .unwrap();
+        log.add_format(2, "BAT", "Qd", "TimeUS,Curr").unwrap();
+        for i in 0..8 {
+            let x = scale * (0.5 + i as f64 / 16.0);
+            log.add_record(1, &[UInt(i), Float(x), Float(x), Float(x)])
+                .unwrap();
+            log.add_record(2, &[UInt(i), Float(i as f64)]).unwrap();
+        }
+        let report = strict(log, grade);
+        let triage = &report["triage"];
+        assert_eq!(triage["compass"], grade);
+        if grade == "warn" {
+            assert!(triage["correlation"].as_f64().unwrap() > 0.999);
+        } else {
+            assert!(triage["correlation"].is_null());
+        }
     }
 }
 

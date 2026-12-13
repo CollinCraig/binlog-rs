@@ -173,7 +173,14 @@ impl Collector {
             .windows(2)
             .filter_map(|pair| {
                 let [(a, v), (b, w)] = [pair[0], pair[1]];
-                (v > 0.0 && b > a && b - a <= 1_000_000).then(|| (((v - w) / v).max(0.0), b))
+                (v > 0.0 && b > a && b - a <= 1_000_000).then(|| {
+                    let drop = ((v - w) / v).max(0.0);
+                    let fraction = [0.10, 0.20]
+                        .into_iter()
+                        .find(|limit| (drop - limit).abs() <= f64::from(f32::EPSILON))
+                        .unwrap_or(drop);
+                    (fraction, b)
+                })
             })
             .max_by(|x, y| x.0.total_cmp(&y.0));
         self.events.sort_by_key(|e| e.time_us);

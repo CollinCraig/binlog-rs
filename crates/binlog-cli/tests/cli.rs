@@ -809,7 +809,7 @@ fn triage_checks_and_strict_exit_codes() {
 
 #[test]
 fn fence_breach_masks_and_resolution() {
-    for code in [0, 1, 2, 3, 4, 8] {
+    for code in [0, 1, 2, 3, 4, 8, 16, 128, 255] {
         let mut log = LogBuilder::new();
         log.add_format(14, "ERR", "QBB", "TimeUS,Subsys,ECode")
             .unwrap();
@@ -823,6 +823,39 @@ fn fence_breach_masks_and_resolution() {
             if code == 0 { "pass" } else { "fail" }
         );
         assert_eq!(report["triage"]["events"][0]["code"], code);
+        assert_eq!(
+            report["triage"]["events"][0]["label"],
+            if code == 0 {
+                "FAILSAFE_RESOLVED"
+            } else {
+                "FAILSAFE_OCCURRED"
+            }
+        );
         assert_eq!(output.status.code(), Some(if code == 0 { 0 } else { 3 }));
+    }
+}
+
+#[test]
+fn voltage_dip_boundaries() {
+    for (volts, elapsed, expected) in [
+        (10.81, 1_000_000, "pass"),
+        (10.8, 1_000_000, "warn"),
+        (9.61, 1_000_000, "warn"),
+        (9.6, 1_000_000, "fail"),
+        (9.0, 1_000_001, "no_data"),
+    ] {
+        let mut log = LogBuilder::new();
+        log.add_format(2, "BAT", "Qf", "TimeUS,Volt").unwrap();
+        log.add_record(2, &[Val::UInt(0), Val::Float(12.0)])
+            .unwrap();
+        log.add_record(2, &[Val::UInt(elapsed), Val::Float(volts)])
+            .unwrap();
+        let file = TempFile::new("dip.bin", &log.finish());
+        let report = json(&binlog(&["health", file.path(), "--json"]));
+        assert_eq!(report["triage"]["voltage_dips"], expected, "{volts}");
+        assert_eq!(
+            report["triage"]["dip_time_us"].is_number(),
+            matches!(expected, "warn" | "fail")
+        );
     }
 }

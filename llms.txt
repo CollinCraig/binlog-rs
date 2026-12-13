@@ -9,8 +9,8 @@ voltage dips, copter PWM saturation), and exports records to CSV or JSON Lines.
 
     cargo install --git https://github.com/CollinCraig/binlog-rs binlog-cli
     binlog summary flight.bin --json
-    binlog health flight.bin --battery lipo --cells 4 --json
-    binlog health flight.bin --battery lipo --cells 4 --strict --json
+    binlog health flight.bin --battery lipo --cells 3 --json
+    binlog health flight_4s.bin --battery lipo --cells 4 --strict --json
     binlog export flight.bin --type BAT --format csv
     binlog export flight.bin --type IMU,VIBE --format jsonl --output imu_vibe.jsonl
 
@@ -18,6 +18,7 @@ In `--strict` mode, `binlog health` prints the report normally and exits 3 if
 the `combined` verdict (core `overall` plus `triage`) is `warn` or `fail`
 (`pass` and `no_data` exit 0; I/O errors exit 1; invalid arguments exit 2).
 Core `overall` remains the worst of `vibration`, `ekf`, and `battery`.
+`binlog export --output` refuses to overwrite the input log file.
 
 ## Build and verify from the workspace root
 

@@ -87,6 +87,10 @@ pub struct HealthReport {
     pub flight: FlightInfo,
     /// Worst subsystem verdict; `no_data` if no subsystem had data.
     pub overall: Verdict,
+    /// `combined` is the worst across core `overall` and the four `triage` indicators
+    /// (`compass`, `timeline`, `voltage_dips`, `saturation`), and is the verdict
+    /// graded by `--strict`.
+    pub combined: Verdict,
     /// Verdict per subsystem.
     pub verdicts: Verdicts,
     /// Vibration section.
@@ -411,12 +415,13 @@ pub fn analyze(data: &[u8], path: &str, options: &HealthOptions) -> HealthReport
     };
     let battery = battery::analyze(series, &options.profile, options.cells, source, 0);
 
-    let triage = collected.triage.finish();
+    let triage = collected.triage.finish(collected.vehicle);
     let verdicts = Verdicts {
         vibration: vibration.verdict,
         ekf: ekf.verdict,
         battery: battery.verdict,
     };
+    let overall = verdicts.vibration.max(verdicts.ekf).max(verdicts.battery);
     HealthReport {
         schema_version: SCHEMA_VERSION,
         tool: ToolInfo::current(),
@@ -433,11 +438,8 @@ pub fn analyze(data: &[u8], path: &str, options: &HealthOptions) -> HealthReport
             vehicle: collected.vehicle.map(Vehicle::name),
             firmware: collected.firmware,
         },
-        overall: verdicts
-            .vibration
-            .max(verdicts.ekf)
-            .max(verdicts.battery)
-            .max(triage.worst()),
+        overall,
+        combined: overall.max(triage.worst()),
         triage,
         verdicts,
         vibration,
@@ -477,6 +479,10 @@ pub fn render_text(report: &HealthReport) -> String {
         label(report.triage.saturation)
     );
     let _ = writeln!(out, "Overall:   {}", label(report.overall));
+    let _ = writeln!(out, "Combined:  {}", label(report.combined));
+    for reason in &report.triage.reasons {
+        let _ = writeln!(out, "  ! {reason}");
+    }
 
     let v = &report.vibration;
     let _ = writeln!(out, "\nVibration: {}", label(v.verdict));

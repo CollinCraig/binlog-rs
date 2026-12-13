@@ -15,6 +15,7 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_FAILURE: u8 = 1;
 /// Exit code for a command line that could not be understood.
 pub const EXIT_USAGE: u8 = 2;
+const EXIT_STRICT: u8 = 3;
 
 /// Buffer size of the export writer.
 const OUTPUT_BUFFER: usize = 256 * 1024;
@@ -319,8 +320,8 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
                     .and_then(|()| stdout.flush())
             };
             let status = finish(result, stderr);
-            if status == EXIT_OK && strict && report.overall >= crate::Verdict::Warn {
-                3
+            if status == EXIT_OK && strict && report.combined >= crate::Verdict::Warn {
+                EXIT_STRICT
             } else {
                 status
             }

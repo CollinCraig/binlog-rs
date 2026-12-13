@@ -344,6 +344,7 @@ fn health_json_schema_and_chemistry_profiles() {
         keys(&lipo),
         [
             "battery",
+            "combined",
             "command",
             "ekf",
             "file",
@@ -360,7 +361,7 @@ fn health_json_schema_and_chemistry_profiles() {
     assert_eq!(lipo["schema_version"], 1);
     assert_eq!(lipo["command"], "health");
     assert_eq!(keys(&lipo["verdicts"]), ["battery", "ekf", "vibration"]);
-    assert_eq!(lipo["overall"], "fail");
+    assert_battery_failsafe(&lipo);
     assert_eq!(lipo["verdicts"]["vibration"], "pass");
     assert_eq!(lipo["verdicts"]["ekf"], "pass");
     assert_eq!(lipo["verdicts"]["battery"], "pass");
@@ -461,6 +462,18 @@ fn health_json_schema_and_chemistry_profiles() {
     assert_eq!(forced["overall"], "fail");
 }
 
+fn assert_battery_failsafe(report: &Value) {
+    assert_eq!(report["overall"], "pass");
+    assert_eq!(report["combined"], "fail");
+    assert_eq!(report["triage"]["timeline"], "fail");
+    let event = &report["triage"]["events"][1];
+    assert_eq!(event["source"], "ERR");
+    assert_eq!(event["subsystem"], 6);
+    assert_eq!(event["code"], 1);
+    assert_eq!(event["time_us"], 20_000_000);
+    assert_eq!(event["label"], "FAILSAFE_OCCURRED");
+}
+
 #[test]
 fn health_text() {
     let log = TempFile::new("flight.bin", &flight_log());
@@ -468,7 +481,9 @@ fn health_text() {
     assert!(output.status.success());
     let text = stdout(&output);
     for needle in [
-        "Overall:   FAIL",
+        "Overall:   PASS",
+        "Combined:  FAIL",
+        "timeline: ERR FAILSAFE_BATT subsystem=6 code=1 FAILSAFE_OCCURRED time_us=20000000",
         "Vibration: PASS",
         "EKF:       PASS",
         "Battery:   PASS",
@@ -601,6 +616,15 @@ fn export_errors_are_clear() {
 
 #[test]
 fn usage_errors_and_missing_files() {
+    for args in [
+        &["summary", "f.bin", "--strict"][..],
+        &["health", "f.bin", "--strict=true"],
+        &[
+            "export", "f.bin", "--type", "BAT", "--format", "csv", "--strict",
+        ],
+    ] {
+        assert_eq!(binlog(args).status.code(), Some(2));
+    }
     let output = binlog(&[]);
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("USAGE:"));
@@ -657,7 +681,7 @@ fn crash_logs_are_reported_not_fatal() {
     assert!((8619..=8621).contains(&records), "{records}");
 
     let health = json(&binlog(&["health", log.path(), "--json"]));
-    assert_eq!(health["overall"], "fail");
+    assert_battery_failsafe(&health);
     assert_eq!(health["parse"]["clean"], false);
     assert!(stdout(&binlog(&["summary", log.path()])).contains("damaged"));
 
@@ -736,6 +760,7 @@ fn triage_checks_and_strict_exit_codes() {
         ] {
             log.add_format(id, name, fmt, fields).unwrap();
         }
+        add_banner(&mut log, "ArduCopter");
         for i in 0..12 {
             let t = i * 100_000;
             let amps = i as f64;
@@ -788,13 +813,27 @@ fn triage_checks_and_strict_exit_codes() {
             triage["events"].as_array().unwrap().len(),
             if fault { 3 } else { 2 }
         );
+        assert_eq!(triage["thresholds"]["ceiling_us"], 1950);
+        assert_eq!(
+            triage["reasons"].as_array().unwrap().len(),
+            if fault { 4 } else { 0 }
+        );
         if fault {
+            let text = stdout(&binlog(&["health", file.path()]));
+            for needle in [
+                "correlation=1.0000 paired_samples=12",
+                "31.25% dip_time_us=800000",
+                "ceiling_samples=12 max_spread_us=480",
+            ] {
+                assert!(text.contains(needle), "{text}");
+            }
             assert_eq!(triage["events"][2]["previous_lane"], 0);
         }
     }
     let mut log = LogBuilder::new();
     log.add_format(1, "RCOU", "H", "C1").unwrap();
     log.add_record(1, &[Val::UInt(1990)]).unwrap();
+    add_banner(&mut log, "ArduCopter");
     let warn = TempFile::new("warn.bin", &log.finish());
     let text = binlog(&["health", warn.path(), "--strict"]);
     assert_eq!(text.status.code(), Some(3));
@@ -859,5 +898,175 @@ fn voltage_dip_boundaries() {
             report["triage"]["dip_time_us"].is_number(),
             matches!(expected, "warn" | "fail")
         );
+    }
+}
+
+fn add_banner(log: &mut LogBuilder, banner: &str) {
+    log.add_format(90, "MSG", "Z", "Message").unwrap();
+    log.add_record(90, &[Val::Str(banner)]).unwrap();
+}
+
+fn strict(log: LogBuilder, expected: &str) -> Value {
+    let f = TempFile::new("strict.bin", &log.finish());
+    let out = binlog(&["health", f.path(), "--strict", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(if matches!(expected, "warn" | "fail") {
+            3
+        } else {
+            0
+        })
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["combined"], expected);
+    report
+}
+
+#[test]
+fn saturation_requires_copter_banner() {
+    for banner in ["ArduPlane", "ArduRover", "ArduSub", "unknown", ""] {
+        let mut log = LogBuilder::new();
+        log.add_format(1, "RCOU", "H", "C3").unwrap();
+        log.add_record(1, &[Val::UInt(1950)]).unwrap();
+        if !banner.is_empty() {
+            add_banner(&mut log, banner);
+        }
+        let report = strict(log, "no_data");
+        assert_eq!(report["triage"]["saturation"], "no_data");
+        assert_eq!(report["triage"]["ceiling_samples"], 0);
+    }
+}
+
+#[test]
+fn isolated_timeline_grades() {
+    for (sub, code, grade, label) in [
+        (10, 0, "warn", "MODE_CHANGE_FAILED"),
+        (12, 1, "fail", "CRASH"),
+        (12, 2, "fail", "LOSS_OF_CONTROL"),
+        (6, 1, "fail", "FAILSAFE_OCCURRED"),
+        (6, 0, "pass", "FAILSAFE_RESOLVED"),
+        (3, 4, "warn", "UNHEALTHY"),
+        (0, 19, "warn", "LOST_GPS"),
+        (0, 34, "warn", "AUTOTUNE_FAILED"),
+        (0, 59, "warn", "ROTOR_SPEED_BELOW_CRITICAL"),
+        (0, 51, "fail", "PARACHUTE_RELEASED"),
+        (0, 54, "fail", "MOTORS_EMERGENCY_STOPPED"),
+        (0, 10, "pass", "ARMED"),
+    ] {
+        let mut log = LogBuilder::new();
+        if sub == 0 {
+            log.add_format(1, "EV", "QB", "TimeUS,Id").unwrap();
+            log.add_record(1, &[Val::UInt(20), Val::UInt(code)])
+                .unwrap();
+        } else {
+            log.add_format(1, "ERR", "QBB", "TimeUS,Subsys,ECode")
+                .unwrap();
+            log.add_record(1, &[Val::UInt(20), Val::UInt(sub), Val::UInt(code)])
+                .unwrap();
+        }
+        let r = strict(log, grade);
+        assert_eq!(r["overall"], "no_data");
+        assert_eq!(r["triage"]["timeline"], grade);
+        assert_eq!(r["triage"]["events"][0]["label"], label);
+        assert_eq!(r["triage"]["events"][0]["verdict"], grade);
+    }
+}
+
+#[test]
+fn lane_switches_follow_time_per_family() {
+    let mut log = LogBuilder::new();
+    log.add_format(1, "XKF4", "QB", "TimeUS,PI").unwrap();
+    log.add_format(2, "NKF4", "QB", "TimeUS,PI").unwrap();
+    for (id, t, lane) in [
+        (1, 100, 0),
+        (2, 50, 2),
+        (1, 300, 1),
+        (1, 200, 0),
+        (2, 250, 0),
+    ] {
+        log.add_record(id, &[Val::UInt(t), Val::UInt(lane)])
+            .unwrap();
+    }
+    let r = strict(log, "warn");
+    let events = r["triage"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    for (e, source, time, prev, next) in [
+        (&events[0], "NKF4", 250, 2, 0),
+        (&events[1], "XKF4", 300, 0, 1),
+    ] {
+        assert_eq!(e["source"], source);
+        assert_eq!(e["time_us"], time);
+        assert_eq!(e["previous_lane"], prev);
+        assert_eq!(e["code"], next);
+    }
+}
+
+#[test]
+fn legacy_compass_pairing_bounds() {
+    use Val::{Int, UInt};
+    for (count, delta, gap, expected, paired) in [
+        (8, 200, 250_000, "warn", 8),
+        (7, 200, 0, "no_data", 7),
+        (8, 199, 0, "no_data", 8),
+        (8, 200, 250_001, "no_data", 0),
+        (8, -200, 0, "no_data", 4),
+    ] {
+        let mut log = LogBuilder::new();
+        log.add_format(1, "CURR", "Qh", "TimeUS,Curr").unwrap();
+        log.add_format(2, "MAG", "QBhhh", "TimeUS,I,MagX,MagY,MagZ")
+            .unwrap();
+        for i in 0..count {
+            let t = i * 1_000_000;
+            let high = (i % 2) as i64;
+            log.add_record(1, &[UInt(t), Int(high * delta)]).unwrap();
+            for instance in [0, 1] {
+                log.add_record(
+                    2,
+                    &[
+                        UInt(t + gap),
+                        UInt(instance),
+                        Int(300 + high * 100),
+                        Int(0),
+                        Int(0),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let r = strict(log, expected);
+        assert_eq!(r["triage"]["compass"], expected);
+        assert_eq!(r["triage"]["paired_samples"], paired);
+    }
+}
+
+#[test]
+fn strict_uses_combined_for_core_and_triage_only_faults() {
+    for (volts, core, dip, combined, exit) in [
+        (vec![16.0, 14.4], "no_data", "warn", "warn", 3),
+        (vec![12.0; 10], "fail", "pass", "fail", 3),
+        (vec![16.0; 10], "pass", "pass", "pass", 0),
+    ] {
+        let mut log = LogBuilder::new();
+        log.add_format(1, "BAT", "Qf", "TimeUS,Volt").unwrap();
+        for (i, v) in volts.into_iter().enumerate() {
+            log.add_record(1, &[Val::UInt(i as u64 * 100_000), Val::Float(v)])
+                .unwrap();
+        }
+        let file = TempFile::new("four-cell.bin", &log.finish());
+        let out = binlog(&[
+            "health",
+            file.path(),
+            "--battery",
+            "lipo",
+            "--cells",
+            "4",
+            "--strict",
+            "--json",
+        ]);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["overall"], core);
+        assert_eq!(report["triage"]["voltage_dips"], dip);
+        assert_eq!(report["combined"], combined);
+        assert_eq!(out.status.code(), Some(exit));
     }
 }

@@ -1,15 +1,42 @@
 //! Additional flight-test indicators. All timestamps are boot microseconds.
 use super::integer_scale;
-use crate::names::{error_code_name, event_name};
+use crate::names::{error_code_name, error_subsystem_name, event_name, Vehicle};
 use crate::Verdict;
 use binlog_core::Record;
 use serde::Serialize;
+use std::fmt::Write as _;
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct Thresholds {
+    pair_window_us: u64,
+    min_pairs: usize,
+    min_current_std_a: f64,
+    min_abs_correlation: f64,
+    min_field_std_fraction: f64,
+    dip_window_us: u64,
+    drop_warn: f64,
+    drop_fail: f64,
+    ceiling_us: u64,
+}
+
+const LIMITS: Thresholds = Thresholds {
+    pair_window_us: 250_000,
+    min_pairs: 8,
+    min_current_std_a: 1.0,
+    min_abs_correlation: 0.8,
+    min_field_std_fraction: 0.05,
+    dip_window_us: 1_000_000,
+    drop_warn: 0.10,
+    drop_fail: 0.20,
+    ceiling_us: 1950,
+};
 
 /// Time-ordered evidence for an error, vehicle event, or primary lane change.
 #[derive(Debug, Clone, Serialize)]
 pub struct Event {
     time_us: Option<u64>,
-    source: String,
+    source: &'static str,
+    verdict: Verdict,
     code: i64,
     subsystem: Option<u64>,
     previous_lane: Option<i64>,
@@ -34,6 +61,8 @@ pub struct Report {
     pub saturation: Verdict,
     ceiling_samples: usize,
     max_spread_us: Option<u64>,
+    pub(super) reasons: Vec<String>,
+    thresholds: Thresholds,
 }
 impl Report {
     pub(super) fn worst(&self) -> Verdict {
@@ -49,9 +78,8 @@ pub(super) struct Collector {
     mag: Vec<(u64, f64)>,
     current: [Vec<(u64, f64)>; 2],
     voltage: [Vec<(u64, f64)>; 2],
-    lanes: [Option<i64>; 2],
+    lanes: [Vec<(Option<u64>, i64)>; 2],
     events: Vec<Event>,
-    event_grade: Option<Verdict>,
     spread: Option<u64>,
     ceiling: usize,
 }
@@ -59,17 +87,6 @@ impl Collector {
     pub(super) fn observe(&mut self, r: &Record<'_, '_>, time: Option<u64>) {
         let unsigned = |name| r.get(name)?.as_u64();
         let number = |name| r.get(name)?.as_f64().filter(|v| v.is_finite());
-        let mut event = |grade, code, subsystem, previous_lane, label| {
-            self.event_grade = Some(self.event_grade.unwrap_or(Verdict::NoData).max(grade));
-            self.events.push(Event {
-                time_us: time,
-                source: r.name().to_owned(),
-                code,
-                subsystem,
-                previous_lane,
-                label,
-            });
-        };
         match r.name() {
             "ERR" => {
                 if let (Some(sub), Some(code)) = (unsigned("Subsys"), unsigned("ECode")) {
@@ -80,7 +97,15 @@ impl Collector {
                         _ if code == 0 => Verdict::Pass,
                         _ => Verdict::Warn,
                     };
-                    event(grade, code as i64, Some(sub), None, label);
+                    self.events.push(Event {
+                        time_us: time,
+                        source: "ERR",
+                        verdict: grade,
+                        code: code as i64,
+                        subsystem: Some(sub),
+                        previous_lane: None,
+                        label,
+                    });
                 }
             }
             "EV" => {
@@ -90,21 +115,21 @@ impl Collector {
                         19 | 34 | 59 => Verdict::Warn,
                         _ => Verdict::Pass,
                     };
-                    event(grade, code as i64, None, None, event_name(code));
+                    self.events.push(Event {
+                        time_us: time,
+                        source: "EV",
+                        verdict: grade,
+                        code: code as i64,
+                        subsystem: None,
+                        previous_lane: None,
+                        label: event_name(code),
+                    });
                 }
             }
             "XKF4" | "NKF4" => {
                 if let Some(lane) = r.get("PI").and_then(|v| v.as_i64()).filter(|v| *v >= 0) {
                     let slot = usize::from(r.name() == "NKF4");
-                    if let Some(previous) = self.lanes[slot].replace(lane).filter(|v| *v != lane) {
-                        event(
-                            Verdict::Warn,
-                            lane,
-                            None,
-                            Some(previous),
-                            Some("PRIMARY_LANE_CHANGED"),
-                        );
-                    }
+                    self.lanes[slot].push((time, lane));
                 }
             }
             "MAG" if unsigned("I").unwrap_or(0) == 0 => {
@@ -146,14 +171,41 @@ impl Collector {
                     let (lo, hi) =
                         values.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v)));
                     self.spread = Some(self.spread.unwrap_or(0).max(hi - lo));
-                    self.ceiling += usize::from(hi >= 1950);
+                    self.ceiling += usize::from(hi >= LIMITS.ceiling_us);
                 }
             }
             _ => {}
         }
     }
 
-    pub(super) fn finish(mut self) -> Report {
+    pub(super) fn finish(mut self, vehicle: Option<Vehicle>) -> Report {
+        if vehicle != Some(Vehicle::Copter) {
+            self.spread = None;
+            self.ceiling = 0;
+        }
+        let mut timeline = Verdict::NoData;
+        for (source, lanes) in ["XKF4", "NKF4"].into_iter().zip(&mut self.lanes) {
+            if lanes.is_empty() {
+                continue;
+            }
+            timeline = Verdict::Pass;
+            lanes.sort_by_key(|row| row.0);
+            for pair in lanes.windows(2) {
+                let (time_us, code) = pair[1];
+                let previous = pair[0].1;
+                if code != previous {
+                    self.events.push(Event {
+                        time_us,
+                        source,
+                        verdict: Verdict::Warn,
+                        code,
+                        subsystem: None,
+                        previous_lane: Some(previous),
+                        label: Some("PRIMARY_LANE_CHANGED"),
+                    });
+                }
+            }
+        }
         let current = primary(&mut self.current);
         let mut pairs = Vec::new();
         for (t, field) in self.mag {
@@ -163,7 +215,9 @@ impl Collector {
                 .flatten()
                 .filter_map(|i| current.get(i))
                 .min_by_key(|(s, _)| s.abs_diff(t));
-            if let Some(&(_, amps)) = nearest.filter(|(s, _)| s.abs_diff(t) <= 250_000) {
+            if let Some(&(_, amps)) =
+                nearest.filter(|(s, _)| s.abs_diff(t) <= LIMITS.pair_window_us)
+            {
                 pairs.push((amps, field));
             }
         }
@@ -173,9 +227,9 @@ impl Collector {
             .windows(2)
             .filter_map(|pair| {
                 let [(a, v), (b, w)] = [pair[0], pair[1]];
-                (b > a && b - a <= 1_000_000).then(|| {
+                (b > a && b - a <= LIMITS.dip_window_us).then(|| {
                     let drop = ((v - w) / v).max(0.0);
-                    let fraction = [0.10, 0.20]
+                    let fraction = [LIMITS.drop_warn, LIMITS.drop_fail]
                         .into_iter()
                         .find(|limit| (drop - limit).abs() <= f64::from(f32::EPSILON))
                         .unwrap_or(drop);
@@ -184,29 +238,71 @@ impl Collector {
             })
             .max_by(|x, y| x.0.total_cmp(&y.0));
         self.events.sort_by_key(|e| e.time_us);
+        let mut reasons = Vec::new();
+        if let Some(r) = correlation.filter(|_| compass >= Verdict::Warn) {
+            reasons.push(format!(
+                "compass: correlation={r:.4} paired_samples={}",
+                pairs.len()
+            ));
+        }
+        if let Some(event) = self.events.iter().max_by_key(|e| e.verdict) {
+            timeline = event.verdict;
+            if timeline >= Verdict::Warn {
+                let mut reason = format!("timeline: {}", event.source);
+                if let Some(id) = event.subsystem {
+                    let _ = write!(
+                        reason,
+                        " {} subsystem={id}",
+                        error_subsystem_name(id).unwrap_or("?")
+                    );
+                }
+                if let Some(lane) = event.previous_lane {
+                    let _ = write!(reason, " previous_lane={lane}");
+                }
+                let _ = write!(
+                    reason,
+                    " code={} {}",
+                    event.code,
+                    event.label.unwrap_or("?")
+                );
+                if let Some(t) = event.time_us {
+                    let _ = write!(reason, " time_us={t}");
+                }
+                reasons.push(reason);
+            }
+        }
+        if let Some((fraction, t)) = dip.filter(|d| d.0 >= LIMITS.drop_warn) {
+            reasons.push(format!(
+                "voltage_dips: {:.2}% dip_time_us={t}",
+                fraction * 100.0
+            ));
+        }
+        if self.ceiling > 0 {
+            reasons.push(format!(
+                "saturation: ceiling_samples={} max_spread_us={}",
+                self.ceiling,
+                self.spread.unwrap_or_default()
+            ));
+        }
         Report {
             compass,
             correlation,
             paired_samples: pairs.len(),
-            timeline: self
-                .event_grade
-                .unwrap_or(if self.lanes.iter().any(Option::is_some) {
-                    Verdict::Pass
-                } else {
-                    Verdict::NoData
-                }),
+            timeline,
+            reasons,
+            thresholds: LIMITS,
             events: self.events,
             voltage_dips: dip.map_or(Verdict::NoData, |(drop, _)| {
-                if drop >= 0.20 {
+                if drop >= LIMITS.drop_fail {
                     Verdict::Fail
-                } else if drop >= 0.10 {
+                } else if drop >= LIMITS.drop_warn {
                     Verdict::Warn
                 } else {
                     Verdict::Pass
                 }
             }),
             max_drop_fraction: dip.map(|d| d.0),
-            dip_time_us: dip.filter(|d| d.0 >= 0.10).map(|d| d.1),
+            dip_time_us: dip.filter(|d| d.0 >= LIMITS.drop_warn).map(|d| d.1),
             saturation: if self.ceiling > 0 {
                 Verdict::Warn
             } else if self.spread.is_some() {
@@ -225,7 +321,7 @@ fn primary(series: &mut [Vec<(u64, f64)>; 2]) -> &[(u64, f64)] {
     &series[index]
 }
 fn interference(pairs: &[(f64, f64)]) -> (Verdict, Option<f64>) {
-    if pairs.len() < 8 {
+    if pairs.len() < LIMITS.min_pairs {
         return (Verdict::NoData, None);
     }
     let n = pairs.len() as f64;
@@ -238,14 +334,16 @@ fn interference(pairs: &[(f64, f64)]) -> (Verdict, Option<f64>) {
         bb += b * b;
         ib += i * b;
     }
-    if ii / n < 1.0 || mean_b <= 0.0 {
+    if (ii / n).sqrt() < LIMITS.min_current_std_a || mean_b <= 0.0 {
         return (Verdict::NoData, None);
     }
     if bb == 0.0 {
         return (Verdict::Pass, None);
     }
     let r = (ib / (ii * bb).sqrt()).clamp(-1.0, 1.0);
-    let grade = if r.abs() >= 0.8 && (bb / n).sqrt() >= 0.05 * mean_b {
+    let grade = if r.abs() >= LIMITS.min_abs_correlation
+        && (bb / n).sqrt() >= LIMITS.min_field_std_fraction * mean_b
+    {
         Verdict::Warn
     } else {
         Verdict::Pass

@@ -1,15 +1,23 @@
 # binlog-rs
 
-A Rust parser for ArduPilot DataFlash (.bin) logs. The binlog CLI summarizes
-flights, reports vibration, EKF and battery metrics, and exports records.
+A zero-copy Rust parser for ArduPilot DataFlash (.bin) logs. The binlog CLI
+summarizes flights, grades vibration (Welch FFT), EKF, battery, and flight
+triage checks (compass/current correlation, error/failsafe/lane timeline,
+voltage dips, candidate motor PWM saturation), and exports records to CSV or
+JSON Lines.
 
 ## Install and run
 
     cargo install --git https://github.com/CollinCraig/binlog-rs binlog-cli
     binlog summary flight.bin --json
     binlog health flight.bin --battery lipo --cells 4 --json
+    binlog health flight.bin --battery lipo --cells 4 --strict --json
     binlog export flight.bin --type BAT --format csv
     binlog export flight.bin --type IMU,VIBE --format jsonl --output imu_vibe.jsonl
+
+In `--strict` mode, `binlog health` prints the report normally and exits 3 if
+the overall verdict is `warn` or `fail` (`pass` and `no_data` exit 0; I/O
+errors exit 1; invalid arguments exit 2).
 
 ## Build and verify from the workspace root
 
@@ -18,16 +26,24 @@ flights, reports vibration, EKF and battery metrics, and exports records.
     cargo test --workspace
     cargo build --release
 
-GitHub Actions runs these four checks on Ubuntu. The tests use synthetic data.
-Real-flight .bin files and hardware logs require separate validation.
+GitHub Actions runs these four checks on Ubuntu (.github/workflows/ci.yml).
+Tagged releases (`v*`) build prebuilt binaries and SHA256SUMS.txt for Linux
+(aarch64/x86_64 musl), macOS (aarch64), and Windows (x86_64) via
+.github/workflows/release.yml. The automated tests use synthetic data;
+real-aircraft .bin files and hardware logs require separate validation.
 
 ## Repository
 
-- Cargo.toml defines the workspace and release profile.
-- crates/binlog-core/src/reader.rs handles framing and recovery. format.rs
-  describes message layouts, and record.rs decodes fields from borrowed bytes.
-- crates/binlog-cli/src/cli.rs parses commands. summary.rs, health/ and
-  export.rs implement them. fft.rs computes accelerometer spectra.
+- Cargo.toml defines the workspace (binlog-core, binlog-cli), `#![forbid(unsafe_code)]`,
+  and the release profile.
+- crates/binlog-core/src/reader.rs handles framing, recovery, and FMTU/UNIT/MULT
+  metadata (including `Reader::field_metadata`). format.rs describes message
+  layouts, and record.rs decodes fields from borrowed bytes.
+- crates/binlog-cli/src/cli.rs parses commands and exit codes. summary.rs,
+  health/ (vibration.rs, ekf.rs, battery.rs, triage.rs), and export.rs
+  implement the subcommands. fft.rs computes accelerometer spectra.
 - Each crate has integration tests in its tests/ directory.
-- README.md documents CLI options, report fields and the SITL comparison.
+- README.md documents CLI options, thresholds, JSON schemas, the Rust library,
+  the v0.1.0 SITL comparison, and development/release workflows.
+- benchmarks/sitl-timings.json stores the v0.1.0 SITL timing samples and log SHA-256.
 - LICENSE contains the MIT license.

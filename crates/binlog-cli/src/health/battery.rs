@@ -1,9 +1,7 @@
 //! Battery health: internal resistance from dV/dI, voltage sag, loaded cell
 //! voltage and charge used.
 //!
-//! The chemistry profiles, limits and estimators follow the
-//! `flight-time-machine` scorecard so that both tools grade a pack the same
-//! way.
+//! Default chemistry profiles, limits, and estimators for LiPo and Li-ion packs.
 
 use serde::Serialize;
 

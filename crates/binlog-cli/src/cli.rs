@@ -38,7 +38,7 @@ COMMANDS:
 
 OPTIONS:
     --json               Print the report as JSON (summary, health).
-    --strict             Exit 3 for any health warning or failure (including JSON).
+    --strict             Exit 3 if the combined verdict (core + triage) warns or fails.
     --battery <profile>  Battery limits: lipo, liion, lipo-4s, liion-4s-21700.
                          Default: lipo.
     --cells <N>          Cell count. Default: from the profile, else detected from
@@ -51,7 +51,7 @@ OPTIONS:
     -V, --version        Print the version.
 
 EXIT CODES:
-    0  success    1  input or output error    2  invalid command line    3  strict health warning/failure
+    0  success    1  input or output error    2  invalid command line    3  strict combined warning/failure
 ";
 
 /// A parsed command line.

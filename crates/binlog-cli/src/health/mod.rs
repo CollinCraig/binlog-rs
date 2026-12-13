@@ -85,11 +85,9 @@ pub struct HealthReport {
     pub parse: ParseInfo,
     /// Time span and firmware.
     pub flight: FlightInfo,
-    /// Worst subsystem verdict; `no_data` if no subsystem had data.
+    /// Worst core subsystem verdict (`vibration`, `ekf`, `battery`); `no_data` if none had data.
     pub overall: Verdict,
-    /// `combined` is the worst across core `overall` and the four `triage` indicators
-    /// (`compass`, `timeline`, `voltage_dips`, `saturation`), and is the verdict
-    /// graded by `--strict`.
+    /// Worst verdict across core `overall` and the four `triage` checks; used by `--strict`.
     pub combined: Verdict,
     /// Verdict per subsystem.
     pub verdicts: Verdicts,
@@ -99,7 +97,7 @@ pub struct HealthReport {
     pub ekf: EkfReport,
     /// Battery section.
     pub battery: BatteryReport,
-    /// Additional flight-test checks and supporting measurements.
+    /// Additional post-flight triage checks and supporting measurements.
     pub triage: triage::Report,
 }
 

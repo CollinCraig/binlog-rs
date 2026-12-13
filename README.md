@@ -161,11 +161,11 @@ were skipped inside the file).
 ### health
 
 Runs vibration, EKF, battery, and flight-triage checks in one pass over the
-log. In v0.2.0, `binlog health` prints a triage summary line directly above
-`Overall:`:
+log. In v0.2.0, `binlog health` prints an uppercase triage summary line
+(`PASS`, `WARN`, `FAIL`, or `NO_DATA`) directly above `Overall:`:
 
 ```text
-Compass/current: <verdict>   Timeline: <verdict>   Voltage dips: <verdict>   PWM saturation: <verdict>
+Compass/current: <VERDICT>   Timeline: <VERDICT>   Voltage dips: <VERDICT>   PWM saturation: <VERDICT>
 ```
 
 The subsystem output below is from the v0.1.0 run on the same simulated
@@ -264,7 +264,7 @@ and `--strict` grading:
 |---|---|---|
 | Compass interference (`compass`) | Pairs primary `MAG` (`I == 0`) field magnitude with the nearest primary `BAT` current (`CURR` fallback) within 250 ms. Needs at least 8 pairs, current std dev >= 1 A, and positive mean field magnitude (otherwise `no_data`). Warns when absolute Pearson correlation >= 0.8 and magnetic field std dev >= 5% of mean. | Correlation alone cannot establish the source of interference. |
 | Error and failsafe timeline (`timeline`) | Preserves `ERR` and `EV` codes, labels, and timestamps (`time_us`), plus independent `XKF4` and `NKF4` primary lane (`PI`) changes. Fails on `FAILSAFE_OCCURRED` (including any nonzero `FAILSAFE_FENCE` breach bitmask), `CRASH`, `LOSS_OF_CONTROL`, `EV` 51 (`PARACHUTE_RELEASED`), and `EV` 54 (`MOTORS_EMERGENCY_STOPPED`). Warns on lane changes, `MODE_CHANGE_FAILED` (including `FLIGHT_MODE` `ECode == 0`, since `ECode` is the mode number that failed to enter), `EV` 19 (`LOST_GPS`), `EV` 34 (`AUTOTUNE_FAILED`), `EV` 59 (`ROTOR_SPEED_BELOW_CRITICAL`), and other nonzero `ERR` codes. Other `ECode == 0` entries pass as resolved. | Only events logged in `ERR`, `EV`, `XKF4`, or `NKF4` are represented. |
-| Voltage dips (`voltage_dips`) | Compares consecutive primary `BAT` (`CURR` fallback) voltage readings strictly increasing in time and at most 1 s apart (with positive starting voltage). Drops >= 10% warn; drops >= 20% fail (fractions within one `f32` epsilon of 10% or 20% snap to the threshold). | Pack voltage alone cannot confirm a flight-controller brownout. |
+| Voltage dips (`voltage_dips`) | Compares consecutive primary `BAT` (`CURR` fallback) voltage readings above 0.5 V strictly increasing in time and at most 1 s apart (samples <= 0.5 V are ignored as implausible, matching the battery check). Drops >= 10% warn; drops >= 20% fail (fractions within one `f32` epsilon of 10% or 20% snap to the threshold). | Pack voltage alone cannot confirm a flight-controller brownout. |
 | Output saturation (`saturation`) | Inspects `RCOU` `C1` through `C4` values in `800..=2200` us, counting samples with any channel >= 1950 us (`ceiling_samples`) and tracking the largest simultaneous spread (`max_spread_us`). Any ceiling hit warns. | Candidate motor channels only; interpret against the vehicle's actual output mapping and endpoints. |
 
 ### Vibration
@@ -545,7 +545,8 @@ def binlog_health(path, battery="lipo", cells=None, strict=False):
     return report
 
 report = binlog_health("flight.bin", battery="liion-4s-21700", strict=True)
-print(report["overall"], report["battery"]["ir"]["estimated_mohm"])
+ir = report["battery"]["ir"]
+print(report["overall"], ir.get("estimated_mohm") if ir else None)
 ```
 
 For raw time series, `binlog export --type BAT --format jsonl` streams records
@@ -827,9 +828,9 @@ Release binary builds (`.github/workflows/release.yml`) run only on numeric
 for one of four targets (`aarch64-unknown-linux-musl`,
 `x86_64-unknown-linux-musl`, `aarch64-apple-darwin`,
 `x86_64-pc-windows-msvc`), verifies that `binlog --version` matches the tag,
-and uploads its archive. The `draft` job writes `SHA256SUMS.txt` over those
-four archives and creates a draft GitHub Release (`--verify-tag --draft`);
-publishing the release is a separate step.
+and archives the binary with `LICENSE`. The `draft` job writes
+`SHA256SUMS.txt` over those four archives and creates a draft GitHub Release
+(`--verify-tag --draft`); publishing the release is a separate step.
 
 ## License
 

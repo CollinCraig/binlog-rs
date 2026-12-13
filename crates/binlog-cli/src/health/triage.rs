@@ -363,7 +363,12 @@ fn interference(pairs: &[(f64, f64)]) -> (Verdict, Option<f64>) {
     if bb == 0.0 {
         return (Verdict::Pass, None);
     }
-    let r = ib / ii.sqrt() / bb.sqrt();
+    let product = ii * bb;
+    let r = if product.is_normal() {
+        ib / product.sqrt()
+    } else {
+        ib / ii.sqrt() / bb.sqrt()
+    };
     if !r.is_finite() {
         return (Verdict::NoData, None);
     }

@@ -1098,6 +1098,32 @@ fn untimed_lanes_cannot_create_switches() {
 }
 
 #[test]
+fn compass_correlation_includes_both_thresholds() {
+    use Val::{Float, UInt};
+    for (last, expected) in [(57.000001, "pass"), (56.999999, "warn"), (57.0, "warn")] {
+        for sign in [1.0, -1.0] {
+            let mut log = LogBuilder::new();
+            log.add_format(1, "MAG", "Qddd", "TimeUS,MagX,MagY,MagZ")
+                .unwrap();
+            log.add_format(2, "BAT", "Qd", "TimeUS,Curr").unwrap();
+            for i in 0..8 {
+                let field = [43.0, 49.0, 51.0, last][i % 4];
+                let amps = 1.0 + sign * [-1.0, -1.0, 1.0, 1.0][i % 4];
+                log.add_record(1, &[UInt(i as u64), Float(field), Float(0.0), Float(0.0)])
+                    .unwrap();
+                log.add_record(2, &[UInt(i as u64), Float(amps)]).unwrap();
+            }
+            let report = strict(log, expected);
+            let triage = &report["triage"];
+            assert_eq!(triage["compass"], expected);
+            if last == 57.0 {
+                assert_eq!(triage["correlation"], sign * 0.8);
+            }
+        }
+    }
+}
+
+#[test]
 fn compass_rejects_overflow_without_losing_finite_correlations() {
     use Val::{Float, UInt};
     for (scale, grade) in [

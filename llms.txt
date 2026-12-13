@@ -1,9 +1,10 @@
 # binlog-rs
 
 A zero-copy Rust parser for ArduPilot DataFlash (.bin) logs. The binlog CLI
-summarizes flights, grades vibration (Welch FFT), EKF, battery, and flight
-triage checks (compass/current correlation, error/failsafe/lane timeline,
-voltage dips, copter PWM saturation), and exports records to CSV or JSON Lines.
+summarizes flights, grades vibration (plus a Welch FFT spectrum), EKF, battery,
+and flight triage checks (compass/current correlation, error/failsafe/lane
+timeline, voltage dips, copter PWM saturation), and exports records to CSV or
+JSON Lines.
 
 ## Install and run
 

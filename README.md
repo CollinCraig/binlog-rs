@@ -33,8 +33,9 @@ License: MIT.
 * For fast Rust indexing, `FMTU`/`UNIT`/`MULT` metadata, Parquet export, or Python and C bindings, see [Poholos/dflog](https://github.com/Poholos/dflog).
 * For Foxglove MCAP conversion, use [arducap](https://github.com/swarmis-us/arducap).
 * Pick `binlog-rs` when you want built-in pass/warn/fail flight health and
-  triage verdicts with CI exit codes in a single `#![forbid(unsafe_code)]`
-  binary and zero external parser dependencies.
+  triage verdicts with CI exit codes in a standalone binary (no unsafe code in
+  this workspace's crates, and zero external dependencies in the parser crate).
+  Triage flags anomalies without proving cause or flight safety.
 
 ## Contents
 
@@ -72,7 +73,9 @@ cargo test --workspace
 For the tag-triggered binary release workflow, see
 [Development and releases](#development).
 
-Basic workflow on a DataFlash log:
+Basic workflow on your own DataFlash logs (no `.bin` fixtures are bundled;
+examples assume an installed `binlog` on `PATH`, or run `./target/release/binlog`
+from a local build):
 
 ```sh
 binlog summary flight.bin
@@ -83,8 +86,9 @@ binlog export flight.bin --type BAT --format csv --output bat.csv
 
 For example, on a minimal synthetic log with two consecutive `BAT` records at
 `TimeUS` `0` and `100000` us dropping from 16.0 V to 14.4 V, `binlog health
-flight_4s.bin --battery lipo --cells 4 --strict` prints (`Overall: NO_DATA`
-because battery health requires at least 10 valid samples) and exits `3`:
+flight_4s.bin --battery lipo --cells 4 --strict` prints this summary excerpt
+(`Overall: NO_DATA` because battery health requires at least 10 valid samples)
+and exits `3`:
 
 ```text
 Compass/current: NO_DATA   Timeline: NO_DATA   Voltage dips: WARN   PWM saturation: NO_DATA
@@ -218,7 +222,8 @@ Battery:   PASS
 Options:
 
 * `--battery lipo|liion|lipo-4s|liion-4s-21700` selects chemistry limits
-  (default `lipo`). The `-4s` profiles fix the cell count at 4.
+  (default `lipo`). `lipo-4s` and `liion-4s-21700` reuse the `lipo` and `liion`
+  per-cell limits with the cell count fixed at 4.
 * `--cells N` overrides the cell count (CLI accepts `1` to `32`). Without
   `--cells` or a fixed-count profile, auto-detection computes
   `ceil(max_v / 4.25 - 1e-9)` from the highest valid pack voltage (`> 0.5 V`),
@@ -247,8 +252,10 @@ $ binlog export flight.bin --type IMU,VIBE --format jsonl --output imu_vibe.json
 
 * Output streams through a 256 KiB buffered writer to standard output or to
   `--output`. `--output` refuses to overwrite the input log file (input and
-  output must be different files; distinct output paths are overwritten as
-  normal).
+  output must be different files). Distinct existing output files are
+  overwritten on Unix and Windows (other targets refuse existing files); on
+  Windows, file export also fails if another process holds the input log open
+  for writing.
 * CSV requires exactly one message type because columns differ per type.
   `--type BAT,VIBE --format csv` exits with code `2`. JSON Lines accepts any
   number of comma-separated types and preserves log order.
@@ -276,7 +283,8 @@ included in the JSON report (sample-validity filters such as `Volt > 0.5 V`,
 Vibration (`30`/`60` m/s/s) and the EKF `1.0` rejection boundary follow
 ArduPilot documentation; the `0.5` EKF warning threshold and default battery
 and triage limits are author heuristics untuned across real hardware packs or
-airframes.
+airframes. `--strict` evaluates these built-in thresholds; if an airframe needs
+custom limits, inspect `--json` in CI.
 
 ### Flight triage
 
@@ -817,8 +825,9 @@ types, 135.276 s, 400 Hz `IMU`, ending in a 13-byte truncated record):
 | `PARM` | 1,453 | 4 | 5,812 | 5,812 | 0 |
 
 The SITL `.bin` file and external comparison scripts are not committed to the
-repository, so independent verification relies on `cargo test --workspace` and
-the recorded timing samples below.
+repository, so this historical field comparison cannot be independently
+reproduced from the repository alone; reproducible checks here are limited to
+`cargo test --workspace` (synthetic logs).
 
 ## Benchmarks
 
@@ -835,13 +844,12 @@ has not been re-timed after v0.2.0 added the `triage` pass, and Rust peer
 | Export `BAT` to CSV | `binlog export --type BAT --format csv` | 18.64 ms | 17.96 ms | 26.88 ms | 814.6 | 18,243,405 |
 | Export `BAT` to CSV | pymavlink `recv_match(type="BAT")` and `csv.writer` | 126.09 ms | 87.57 ms | 130.06 ms | 120.4 | 2,696,298 |
 | Export `BAT` to CSV | `mavlogdump.py --types BAT --format csv` | 381.51 ms | 361.93 ms | 433.58 ms | 39.8 | 891,136 |
-| Health report | `binlog health --json` | 33.39 ms | 28.52 ms | 37.93 ms | 454.7 | 10,183,575 |
+| Health report (v0.1.0, pre-triage) | `binlog health --json` | 33.39 ms | 28.52 ms | 37.93 ms | 454.7 | 10,183,575 |
 
-Speedup of `binlog` (ratio of medians, 6.8x to 133.2x depending on workload):
+Speedup of `binlog` on comparable `BAT` CSV export tasks (ratio of medians):
 
 | Task | Against | Speedup |
 |---|---|---|
-| Summary (frame and count) | pymavlink `recv_msg` full decode loop, in process | 133.2x |
 | Export `BAT` to CSV | pymavlink `recv_match`, in process | 6.8x |
 | Export `BAT` to CSV | `mavlogdump.py`, process to process | 20.5x |
 

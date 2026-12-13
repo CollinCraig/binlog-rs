@@ -31,8 +31,8 @@ USAGE:
 COMMANDS:
     summary   File size, parse and recovery statistics, record counts per message
               type, flight duration, mode transitions, errors, events, parameters.
-    health    Vibration (VIBE, IMU, accelerometer FFT), EKF innovations (XKF4 or
-              NKF4) and battery (BAT or CURR) checks with a verdict per subsystem.
+    health    Vibration (VIBE, IMU, accelerometer FFT), EKF (XKF4/NKF4), battery
+              (BAT/CURR), and triage (compass, timeline, dips, PWM) verdicts.
     export    Records of one or more message types as CSV or JSON Lines.
 
 OPTIONS:
@@ -577,6 +577,7 @@ mod tests {
             "--format",
             "--output",
             "--json",
+            "--strict",
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }

@@ -3,30 +3,31 @@
 [![CI](https://github.com/CollinCraig/binlog-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/binlog-rs/actions/workflows/ci.yml)
 
 A zero-copy Rust parser for ArduPilot DataFlash (`.bin`) logs and a standalone
-command line tool (`binlog`) for headless post-flight triage. It summarizes
-logs, grades vibration (including an accelerometer Welch FFT), EKF innovations,
-battery health, and flight-triage indicators (compass/current correlation,
-error/failsafe/lane timeline, abrupt voltage dips, and output saturation), and
-exports selected message types to CSV or JSON Lines.
+CLI (`binlog`) for headless post-flight triage on a companion computer or in
+CI. It summarizes logs, runs core health checks (vibration with Welch FFT, EKF
+innovations, battery health) plus four triage checks, and exports selected
+message types to CSV or JSON Lines without a Python or GUI runtime.
 
 * **Zero-copy parser.** `binlog-core` walks a `&[u8]` without allocating per
   record. Records borrow payloads from the input slice and layouts from the
   reader.
 * **Safe and minimal.** `#![forbid(unsafe_code)]` is set across the workspace.
-  `binlog-core` has zero external dependencies; `binlog-cli` depends only on
-  `serde` and `serde_json`.
+  `binlog-core` has zero external dependencies; `binlog-cli` depends on
+  `binlog-core` plus `serde` and `serde_json` as its only external
+  dependencies.
 * **Crash tolerant.** Truncated tails from power loss, mid-file garbage,
-  unknown message types, and malformed `FMT` records are handled without
-  panicking. The reader resynchronizes and accounts for every byte in
-  `ParseStats`.
+  unknown message types, and malformed `FMT` records are handled by
+  resynchronizing rather than panicking (covered by recovery and fuzz tests).
+  The reader accounts for every byte in `ParseStats`.
 * **CI-friendly verdicts.** `binlog health --strict --json` emits a versioned
-  JSON report and exits `3` on any warning or failure.
-* **SITL-verified.** On a 15.18 MB ArduCopter software-in-the-loop (SITL) log,
-  the v0.1.0 release binary matched `pymavlink` on all 72 message types and
-  3,806,181 field values, completing `summary --json` in 20.38 ms median
+  JSON report and exits `3` when the `combined` verdict (core checks plus
+  triage) warns or fails.
+* **SITL-verified.** On one 15.18 MB ArduCopter software-in-the-loop (SITL)
+  log, the v0.1.0 release binary matched `pymavlink` on all 72 message types
+  and 3,806,181 field values, completing `summary --json` in 20.38 ms median
   compared with 2713.97 ms for a `pymavlink` counting loop. See
-  [Verification](#verification) and [Benchmarks](#benchmarks). Real-aircraft
-  and hardware logs require separate validation.
+  [Verification](#verification) and [Benchmarks](#benchmarks). This project has
+  not been tested on logs from real aircraft.
 
 License: MIT.
 
@@ -38,8 +39,8 @@ License: MIT.
 * For fast Rust indexing, `FMTU`/`UNIT`/`MULT` metadata, Parquet export, or Python and C bindings, see [Poholos/dflog](https://github.com/Poholos/dflog).
 * For Foxglove MCAP conversion, use [arducap](https://github.com/swarmis-us/arducap).
 * `binlog-rs` targets headless post-flight triage on a companion computer
-  (such as a Raspberry Pi 5) or in CI, with one standalone binary and no Python
-  or GUI runtime.
+  (such as a Raspberry Pi 5; ARM timings are not yet measured) or in CI, with
+  one standalone binary and no Python or GUI runtime.
 
 ## Contents
 
@@ -73,11 +74,9 @@ cargo build --release
 cargo test --workspace
 ```
 
-Numeric release tags (`vX.Y.Z`) run `.github/workflows/release.yml` to verify
-matching binary versions and stage a draft GitHub Release with four archives
-(`aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl`,
-`aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) plus `SHA256SUMS.txt` for
-separate publication.
+Requires a Rust toolchain (edition 2021; tested on Rust 1.100.1, no MSRV
+pinned). For the tag-triggered binary release workflow, see
+[Development and releases](#development).
 
 Basic workflow on a DataFlash log:
 
@@ -111,7 +110,13 @@ Exit codes:
 * `0`: success (including `pass` and `no_data` in `--strict` mode)
 * `1`: input or output error
 * `2`: invalid command line
-* `3`: health verdict is `warn` or `fail` when `--strict` is set
+* `3`: `combined` health verdict (core checks plus triage) is `warn` or `fail`
+  when `--strict` is set
+
+`--strict` grades only the `combined` health verdict. Missing telemetry
+(`no_data`) and parse damage (`parse.clean == false`) still exit `0` unless a
+health check warns or fails, so CI scripts that require complete logs should
+also inspect `parse.clean` and individual verdicts in JSON.
 
 ### summary
 
@@ -162,7 +167,8 @@ were skipped inside the file).
 
 Runs vibration, EKF, battery, and flight-triage checks in one pass over the
 log. In v0.2.0, `binlog health` prints an uppercase triage summary line
-(`PASS`, `WARN`, `FAIL`, or `NO_DATA`) directly above `Overall:`:
+(`PASS`, `WARN`, `FAIL`, or `NO_DATA`) and combined verdict alongside core
+`Overall:`:
 
 ```text
 Compass/current: <VERDICT>   Timeline: <VERDICT>   Voltage dips: <VERDICT>   PWM saturation: <VERDICT>
@@ -210,12 +216,16 @@ Options:
 * `--battery lipo|liion|lipo-4s|liion-4s-21700` selects chemistry limits
   (default `lipo`). The `-4s` profiles fix the cell count at 4.
 * `--cells N` overrides the cell count (`1` to `32`). Without `--cells` or a
-  fixed-count profile, the count is detected from the highest pack voltage in
-  the log.
+  fixed-count profile, the count is detected from the highest pack voltage as
+  `ceil(max_v / 4.25 - 1e-9)` clamped to `1..=64` (defaulting to `4` if no
+  positive finite voltage exists). Because a partially charged pack is
+  ambiguous (for example, 21.0 V fits both a full 5S pack and a low 6S pack)
+  and shifts every per-cell limit, pass `--cells` explicitly in CI.
 * `--json` prints the versioned JSON report described in
   [JSON output](#json-output).
 * `--strict` prints the report normally (text or JSON), then exits `3` if
-  `overall` is `warn` or `fail`. `pass` and `no_data` exit `0`.
+  `combined` (core `overall` plus `triage`) is `warn` or `fail`. `pass` and
+  `no_data` exit `0`.
 
 ### export
 
@@ -250,22 +260,25 @@ $ binlog export flight.bin --type IMU,VIBE --format jsonl --output imu_vibe.json
 ## Health checks
 
 Every check produces one of four verdicts: `no_data`, `pass`, `warn`, or
-`fail` (ordered by severity). The `overall` verdict is the worst across the
-three core subsystems (`vibration`, `ekf`, `battery`) and the four `triage`
-indicators (`compass`, `timeline`, `voltage_dips`, `saturation`). Every
-applied threshold for the core subsystems is included in the JSON report.
+`fail` (ordered by severity). Core `overall` is the worst across the three
+core subsystems (`vibration`, `ekf`, `battery`), preserving v0.1.0 semantics.
+`combined` is the worst across core `overall` and the four `triage` indicators
+(`compass`, `timeline`, `voltage_dips`, `saturation`), and is the verdict
+graded by `--strict`. Every applied threshold for the core subsystems is
+included in the JSON report. Default battery and triage limits are author
+heuristics untuned across real hardware packs or airframes.
 
 ### Flight triage
 
-The `triage` checks add four post-flight indicators used in both text output
-and `--strict` grading:
+The `triage` checks add four post-flight indicators rolled into `combined`
+(and therefore `--strict` exit `3`):
 
 | Triage indicator | Sources and thresholds | Limitations |
 |---|---|---|
-| Compass interference (`compass`) | Pairs primary `MAG` (`I == 0`) field magnitude with the nearest primary `BAT` current (`CURR` fallback) within 250 ms. Needs at least 8 pairs, current std dev >= 1 A, and positive mean field magnitude (otherwise `no_data`). Warns when absolute Pearson correlation >= 0.8 and magnetic field std dev >= 5% of mean. | Correlation alone cannot establish the source of interference. |
+| Compass interference (`compass`) | Pairs primary `MAG` (`I == 0`) field magnitude with the nearest non-negative (`>= 0 A`) primary `BAT` current (`CURR` fallback) within 250 ms. Needs at least 8 pairs, current std dev >= 1 A, and positive mean field magnitude (otherwise `no_data`). Warns when absolute Pearson correlation >= 0.8 and magnetic field std dev >= 5% of mean. | Correlation alone cannot establish the source of interference; negative current samples are ignored. |
 | Error and failsafe timeline (`timeline`) | Preserves `ERR` and `EV` codes, labels, and timestamps (`time_us`), plus independent `XKF4` and `NKF4` primary lane (`PI`) changes. Fails on `FAILSAFE_OCCURRED` (including any nonzero `FAILSAFE_FENCE` breach bitmask), `CRASH`, `LOSS_OF_CONTROL`, `EV` 51 (`PARACHUTE_RELEASED`), and `EV` 54 (`MOTORS_EMERGENCY_STOPPED`). Warns on lane changes, `MODE_CHANGE_FAILED` (including `FLIGHT_MODE` `ECode == 0`, since `ECode` is the mode number that failed to enter), `EV` 19 (`LOST_GPS`), `EV` 34 (`AUTOTUNE_FAILED`), `EV` 59 (`ROTOR_SPEED_BELOW_CRITICAL`), and other nonzero `ERR` codes. Other `ECode == 0` entries pass as resolved. | Only events logged in `ERR`, `EV`, `XKF4`, or `NKF4` are represented. |
 | Voltage dips (`voltage_dips`) | Compares consecutive primary `BAT` (`CURR` fallback) voltage readings above 0.5 V strictly increasing in time and at most 1 s apart (samples <= 0.5 V are ignored as implausible, matching the battery check). Drops >= 10% warn; drops >= 20% fail (fractions within one `f32` epsilon of 10% or 20% snap to the threshold). | Pack voltage alone cannot confirm a flight-controller brownout. |
-| Output saturation (`saturation`) | Inspects `RCOU` `C1` through `C4` values in `800..=2200` us, counting samples with any channel >= 1950 us (`ceiling_samples`) and tracking the largest simultaneous spread (`max_spread_us`). Any ceiling hit warns. | Candidate motor channels only; interpret against the vehicle's actual output mapping and endpoints. |
+| Output saturation (`saturation`) | Inspects `RCOU` `C1` through `C4` values in `800..=2200` us on all vehicle types, counting samples with any channel >= 1950 us (`ceiling_samples`) and tracking the largest simultaneous spread (`max_spread_us`). Any ceiling hit warns. | Not gated on copter. On planes, rovers, or non-standard endpoints, inspect `verdicts` and individual `triage` keys in JSON rather than relying only on `--strict`. |
 
 ### Vibration
 
@@ -292,8 +305,9 @@ The accelerometer spectrum is a Welch estimate on the primary IMU (`AccX`,
   spectrum `2 |X| / sum(w)` in m/s/s,
 * sample rate estimated from logged timestamps (mean of steps within 50% of the
   median step),
-* top peaks per axis above 5 Hz by prominence, with log-parabolic interpolation
-  between bins,
+* top peaks per axis above 5 Hz (or above the first non-DC bin when
+  Nyquist <= 10 Hz) by prominence, with log-parabolic interpolation between
+  bins,
 * band summary over 0-5, 5-20, 20-50, 50-100, 100-200, and 200-500 Hz (clipped
   at the Nyquist frequency) with power and RMS per axis.
 
@@ -397,20 +411,26 @@ always holds.
 ### health
 
 Top-level keys: `schema_version`, `tool`, `command`, `file`, `parse`,
-`flight`, `overall`, `verdicts`, `vibration`, `ekf`, `battery`, and `triage`.
+`flight`, `overall`, `combined`, `verdicts`, `vibration`, `ekf`, `battery`,
+and `triage`.
 
-Core subsystem example (values from the v0.1.0 SITL run; see the `triage`
+Core subsystem example (values from the v0.1.0 SITL run; common `tool`, `file`,
+and `parse` envelope fields shown above are elided, and see the `triage`
 schema below):
 
 ```json
 {
   "schema_version": 1,
+  "tool": { "...": "..." },
   "command": "health",
+  "file": { "...": "..." },
+  "parse": { "...": "..." },
   "flight": {
     "first_time_us": 44676289, "last_time_us": 179952157, "duration_s": 135.275868,
     "vehicle": "copter", "firmware": "ArduCopter V4.8.0-dev (44d4d68b)"
   },
   "overall": "pass",
+  "combined": "pass",
   "verdicts": { "vibration": "pass", "ekf": "pass", "battery": "pass" },
   "vibration": {
     "verdict": "pass", "reasons": [],
@@ -511,21 +531,21 @@ Notes for consumers:
 * Verdict strings are `pass`, `warn`, `fail`, and `no_data`. A subsystem
   without data reports `"verdict": "no_data"` with a reason, and uncomputed
   fields are `null`.
-* `verdicts` holds only `vibration`, `ekf`, and `battery`. `overall` is the
-  worst of `verdicts` and `triage.{compass, timeline, voltage_dips,
-  saturation}`, so `overall` can be `warn` or `fail` even when all three
-  entries in `verdicts` are `pass`.
+* `verdicts` holds `vibration`, `ekf`, and `battery`, and `overall` is the
+  worst of those three core subsystems (preserving v0.1.0 `schema_version: 1`
+  behavior). `combined` is the worst of `overall` and
+  `triage.{compass, timeline, voltage_dips, saturation}` and is what `--strict`
+  grades, so `combined` can be `warn` or `fail` even when `overall` and all
+  three entries in `verdicts` are `pass`.
 * `reasons` lists what triggered a warning or failure in plain text.
 * `t_peak_s` and `t_min_s` are seconds since boot (`TimeUS / 1e6`).
   `triage.events[].time_us` and `triage.dip_time_us` are boot microseconds
   (`dip_time_us` is `null` unless the worst voltage drop reaches 10%).
 * Legacy logs with `TimeMS` instead of `TimeUS` are converted to microseconds.
 
-### Using it from Python (and flight-time-machine)
+### Using it from Python
 
-`flight-time-machine` grades flights from telemetry in Python, and `binlog`'s
-battery profiles and resistance estimators match its scorecard. To invoke
-`binlog` from Python:
+To invoke `binlog` from Python and inspect both `overall` and `combined`:
 
 ```python
 import json, subprocess
@@ -546,13 +566,20 @@ def binlog_health(path, battery="lipo", cells=None, strict=False):
 
 report = binlog_health("flight.bin", battery="liion-4s-21700", strict=True)
 ir = report["battery"]["ir"]
-print(report["overall"], ir.get("estimated_mohm") if ir else None)
+print(report["overall"], report["combined"], ir.get("estimated_mohm") if ir else None)
 ```
 
-For raw time series, `binlog export --type BAT --format jsonl` streams records
-that load directly into a data frame.
+For raw time series, `binlog export flight.bin --type BAT --format jsonl`
+streams records that load directly into a data frame.
 
 ## Library
+
+Add `binlog-core` from Git in `Cargo.toml`:
+
+```toml
+[dependencies]
+binlog-core = { git = "https://github.com/CollinCraig/binlog-rs" }
+```
 
 ```rust
 use binlog_core::Reader;
@@ -560,19 +587,25 @@ use binlog_core::Reader;
 fn main() -> std::io::Result<()> {
     let data = std::fs::read("flight.bin")?;
     let mut reader = Reader::new(&data);
-    let mut lowest = f64::INFINITY;
+    let mut lowest: Option<f64> = None;
     while let Some(record) = reader.next_record() {
         if record.name() == "BAT" {
             if let Some(volt) = record.get("Volt").and_then(|v| v.as_f64()) {
-                lowest = lowest.min(volt);
+                lowest = Some(lowest.map_or(volt, |min| min.min(volt)));
             }
         }
     }
     let stats = reader.stats();
-    println!(
-        "lowest voltage {lowest:.2} V, {} records, {} bytes skipped",
-        stats.records_parsed, stats.resync_bytes_skipped
-    );
+    match lowest {
+        Some(v) => println!(
+            "lowest voltage {v:.2} V, {} records, {} bytes skipped",
+            stats.records_parsed, stats.resync_bytes_skipped
+        ),
+        None => println!(
+            "no BAT.Volt records, {} records, {} bytes skipped",
+            stats.records_parsed, stats.resync_bytes_skipped
+        ),
+    }
     Ok(())
 }
 ```
@@ -632,8 +665,8 @@ bounds-checked little-endian read at a fixed offset.
 When bytes at the read cursor do not form a valid record, the reader scans
 forward for the next `0xA3 0x95` sync marker followed by a known type whose
 record is followed by another sync marker (or ends exactly at EOF). That
-lookahead prevents stray `0xA3 0x95` byte pairs inside payloads or garbage
-from being accepted as records.
+lookahead reduces false matches from stray `0xA3 0x95` byte pairs inside
+payloads or garbage during resynchronization.
 
 | Counter | Meaning |
 |---|---|
@@ -654,8 +687,9 @@ throughout.
 ### No unsafe code
 
 `#![forbid(unsafe_code)]` is enforced in every crate root and in the workspace
-lint table, so it cannot be overridden with `#[allow]`. Log files are read with
-`std::fs::read` rather than memory mapping.
+lint table, so it cannot be overridden with `#[allow]`. Log files are read into
+memory with `std::fs::read` rather than memory mapping, so peak RAM is roughly
+the log file size plus any series collected by `binlog health`.
 
 ## Format specifiers
 
@@ -718,8 +752,8 @@ logs covering:
 * end-to-end `binlog` CLI commands (`summary`, `health`, `export`, usage and
   I/O error handling).
 
-The automated suite uses synthetic logs only. Real-aircraft and hardware
-`.bin` files require separate validation.
+The automated suite uses synthetic logs only. This project has not been run on
+logs from real aircraft; validate separately on hardware `.bin` files.
 
 ### SITL cross-validation against pymavlink (v0.1.0)
 
@@ -734,8 +768,9 @@ The v0.1.0 release binary was cross-validated against `pymavlink` 2.4.50
   both parsers), stopping at the same truncated tail.
 * **Field values, whole log:** 3,806,181 values across all 72 message types,
   0 mismatches (accepting direct equality or numeric equality after float32
-  conversion; `FILE.Data` compared as bytes). The log exercised format
-  characters `b B h H i I f d n N Z c C e L M Q`.
+  conversion; `FILE.Data` compared as bytes). The log exercised 17 of the 21
+  format characters (`b B h H i I f d n N Z c C e L M Q`); `a`, `E`, `q`, and
+  `g` are covered by synthetic tests only.
 * **Field values, per health message type:**
 
 | Type | Records | Fields | Values compared | Matched | Mismatches |
@@ -801,7 +836,8 @@ Methodology:
   record.
 * Machine: AMD Ryzen 9 5900X, Ubuntu 22.04 under WSL 2, Rust 1.100.1 (release
   profile: `opt-level = 3`, fat LTO, single codegen unit), Python 3.10.12,
-  `pymavlink` 2.4.50, with ordinary desktop background load.
+  `pymavlink` 2.4.50, with ordinary desktop background load. ARM/Raspberry Pi 5
+  timings have not been measured yet.
 
 ## Development and releases
 
@@ -830,7 +866,9 @@ for one of four targets (`aarch64-unknown-linux-musl`,
 `x86_64-pc-windows-msvc`), verifies that `binlog --version` matches the tag,
 and archives the binary with `LICENSE`. The `draft` job writes
 `SHA256SUMS.txt` over those four archives and creates a draft GitHub Release
-(`--verify-tag --draft`); publishing the release is a separate step.
+(`--verify-tag --draft`); publishing the release is a separate step. Linux
+musl, macOS arm64, and hosted GitHub Actions draft-creation steps have not yet
+run on GitHub's runners.
 
 ## License
 

@@ -16,8 +16,9 @@ JSON Lines.
     binlog export flight.bin --type IMU,VIBE --format jsonl --output imu_vibe.jsonl
 
 In `--strict` mode, `binlog health` prints the report normally and exits 3 if
-the overall verdict is `warn` or `fail` (`pass` and `no_data` exit 0; I/O
-errors exit 1; invalid arguments exit 2).
+the `combined` verdict (core `overall` plus `triage`) is `warn` or `fail`
+(`pass` and `no_data` exit 0; I/O errors exit 1; invalid arguments exit 2).
+Core `overall` remains the worst of `vibration`, `ekf`, and `battery`.
 
 ## Build and verify from the workspace root
 
@@ -36,8 +37,8 @@ and hardware logs require separate validation.
 
 ## Repository
 
-- Cargo.toml defines the workspace (binlog-core, binlog-cli), `#![forbid(unsafe_code)]`,
-  and the release profile.
+- Cargo.toml defines the workspace (binlog-core, binlog-cli), workspace lint
+  `unsafe_code = "forbid"`, and the release profile.
 - crates/binlog-core/src/reader.rs handles framing, recovery, and FMTU/UNIT/MULT
   metadata (including `Reader::field_metadata`). format.rs describes message
   layouts, and record.rs decodes fields from borrowed bytes.

@@ -73,9 +73,11 @@ cargo build --release
 cargo test --workspace
 ```
 
-Tagged GitHub Releases (`v*`) also attach prebuilt archives and
-`SHA256SUMS.txt` for `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl`,
-`aarch64-apple-darwin`, and `x86_64-pc-windows-msvc`.
+Numeric release tags (`vX.Y.Z`) run `.github/workflows/release.yml` to verify
+matching binary versions and stage a draft GitHub Release with four archives
+(`aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl`,
+`aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) plus `SHA256SUMS.txt` for
+separate publication.
 
 Basic workflow on a DataFlash log:
 
@@ -261,8 +263,8 @@ and `--strict` grading:
 | Triage indicator | Sources and thresholds | Limitations |
 |---|---|---|
 | Compass interference (`compass`) | Pairs primary `MAG` (`I == 0`) field magnitude with the nearest primary `BAT` current (`CURR` fallback) within 250 ms. Needs at least 8 pairs, current std dev >= 1 A, and positive mean field magnitude (otherwise `no_data`). Warns when absolute Pearson correlation >= 0.8 and magnetic field std dev >= 5% of mean. | Correlation alone cannot establish the source of interference. |
-| Error and failsafe timeline (`timeline`) | Preserves `ERR` and `EV` codes, labels, and timestamps (`time_us`), plus independent `XKF4` and `NKF4` primary lane (`PI`) changes. Fails on `FAILSAFE_OCCURRED` (including any nonzero `FAILSAFE_FENCE` breach bitmask), `CRASH`, `LOSS_OF_CONTROL`, `EV` 51 (`PARACHUTE_RELEASED`), and `EV` 54 (`MOTORS_EMERGENCY_STOPPED`). Warns on lane changes, `MODE_CHANGE_FAILED`, `EV` 19 (`LOST_GPS`), `EV` 34 (`AUTOTUNE_FAILED`), `EV` 59 (`ROTOR_SPEED_BELOW_CRITICAL`), and other nonzero `ERR` codes. Resolved errors (`ECode == 0`) pass. | Only events logged in `ERR`, `EV`, `XKF4`, or `NKF4` are represented. |
-| Voltage dips (`voltage_dips`) | Compares consecutive primary `BAT` (`CURR` fallback) voltage readings strictly increasing in time and at most 1 s apart (with positive starting voltage). Drops >= 10% warn; drops >= 20% fail. | Pack voltage alone cannot confirm a flight-controller brownout. |
+| Error and failsafe timeline (`timeline`) | Preserves `ERR` and `EV` codes, labels, and timestamps (`time_us`), plus independent `XKF4` and `NKF4` primary lane (`PI`) changes. Fails on `FAILSAFE_OCCURRED` (including any nonzero `FAILSAFE_FENCE` breach bitmask), `CRASH`, `LOSS_OF_CONTROL`, `EV` 51 (`PARACHUTE_RELEASED`), and `EV` 54 (`MOTORS_EMERGENCY_STOPPED`). Warns on lane changes, `MODE_CHANGE_FAILED` (including `FLIGHT_MODE` `ECode == 0`, since `ECode` is the mode number that failed to enter), `EV` 19 (`LOST_GPS`), `EV` 34 (`AUTOTUNE_FAILED`), `EV` 59 (`ROTOR_SPEED_BELOW_CRITICAL`), and other nonzero `ERR` codes. Other `ECode == 0` entries pass as resolved. | Only events logged in `ERR`, `EV`, `XKF4`, or `NKF4` are represented. |
+| Voltage dips (`voltage_dips`) | Compares consecutive primary `BAT` (`CURR` fallback) voltage readings strictly increasing in time and at most 1 s apart (with positive starting voltage). Drops >= 10% warn; drops >= 20% fail (fractions within one `f32` epsilon of 10% or 20% snap to the threshold). | Pack voltage alone cannot confirm a flight-controller brownout. |
 | Output saturation (`saturation`) | Inspects `RCOU` `C1` through `C4` values in `800..=2200` us, counting samples with any channel >= 1950 us (`ceiling_samples`) and tracking the largest simultaneous spread (`max_spread_us`). Any ceiling hit warns. | Candidate motor channels only; interpret against the vehicle's actual output mapping and endpoints. |
 
 ### Vibration
@@ -819,11 +821,15 @@ Generated API documentation follows `#![warn(missing_docs)]` in both crates:
 cargo doc --workspace --no-deps
 ```
 
-Release binary builds (`.github/workflows/release.yml`) run on `v*` tag pushes.
-The workflow builds `--locked --release --bin binlog` for Linux (`aarch64` and
-`x86_64` musl), macOS (`aarch64-apple-darwin`), and Windows
-(`x86_64-pc-windows-msvc`), checks `binlog --version` on each runner, writes
-`SHA256SUMS.txt`, and publishes the archives to GitHub Releases.
+Release binary builds (`.github/workflows/release.yml`) run only on numeric
+`vX.Y.Z` tags (`v[0-9]+.[0-9]+.[0-9]+`). Each runner runs
+`cargo test --locked --workspace`, builds `--locked --release --bin binlog`
+for one of four targets (`aarch64-unknown-linux-musl`,
+`x86_64-unknown-linux-musl`, `aarch64-apple-darwin`,
+`x86_64-pc-windows-msvc`), verifies that `binlog --version` matches the tag,
+and uploads its archive. The `draft` job writes `SHA256SUMS.txt` over those
+four archives and creates a draft GitHub Release (`--verify-tag --draft`);
+publishing the release is a separate step.
 
 ## License
 

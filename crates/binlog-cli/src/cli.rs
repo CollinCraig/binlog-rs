@@ -1,9 +1,10 @@
-//! Command line parsing and the three commands.
+//! Command line parsing and the four commands.
 
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 
+use crate::diff::{self, DiffOptions, DEFAULT_TOLERANCE_PCT, MAX_TOLERANCE_PCT};
 use crate::export::{export, ExportError, ExportFormat};
 use crate::health::battery::{BatteryProfile, PROFILE_NAMES};
 use crate::health::{self, HealthOptions};
@@ -17,6 +18,8 @@ pub const EXIT_FAILURE: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 /// Exit code when `--strict` sees a `combined` warning or failure.
 pub const EXIT_STRICT: u8 = 3;
+/// Exit code of `binlog diff` when the candidate regressed.
+pub const EXIT_REGRESSION: u8 = 3;
 
 /// Buffer size of the export writer.
 const OUTPUT_BUFFER: usize = 256 * 1024;
@@ -28,6 +31,8 @@ binlog: fast reader for ArduPilot DataFlash (.bin) logs
 USAGE:
     binlog summary <file.bin> [--json]
     binlog health  <file.bin> [--battery <profile>] [--cells <N>] [--json] [--strict]
+    binlog diff    <baseline.bin> <candidate.bin> [--tolerance <PCT>]
+                   [--battery <profile>] [--cells <N>] [--json]
     binlog export  <file.bin> --type <TYPE[,TYPE...]> --format <csv|jsonl> [--output <path>]
 
 COMMANDS:
@@ -35,11 +40,17 @@ COMMANDS:
               type, flight duration, mode transitions, errors, events, parameters.
     health    Vibration (VIBE, IMU, accelerometer FFT), EKF (XKF4/NKF4), battery
               (BAT/CURR), and triage (compass, timeline, dips, PWM) verdicts.
+    diff      Health of two flights side by side: verdicts, vibration and FFT
+              peaks, EKF innovations, battery resistance and sag, error, mode
+              and event counts, parameter changes. Exits with 3 if the
+              candidate regressed against the baseline.
     export    Records of one or more message types as CSV or JSON Lines.
 
 OPTIONS:
-    --json               Print the report as JSON (summary, health).
+    --json               Print the report as JSON (summary, health, diff).
     --strict             Exit 3 if the combined verdict (core + triage) warns or fails.
+    --tolerance <PCT>    diff: relative change a metric may show before it
+                         counts, in percent (0 to 1000). Default: 25.
     --battery <profile>  Battery limits: lipo, liion, lipo-4s, liion-4s-21700.
                          Default: lipo.
     --cells <N>          Cell count. Default: from the profile, else detected from
@@ -53,7 +64,9 @@ OPTIONS:
     -V, --version        Print the version.
 
 EXIT CODES:
-    0  success    1  input or output error    2  invalid command line    3  strict combined warning/failure
+    0  success (diff: no regression)    1  input or output error
+    2  invalid command line
+    3  strict combined warning/failure, or diff: the candidate regressed
 ";
 
 /// A parsed command line.
@@ -74,6 +87,17 @@ pub enum Command {
         options: HealthOptions,
         /// Return exit code 3 when `combined` warns or fails.
         strict: bool,
+        /// Print JSON instead of text.
+        json: bool,
+    },
+    /// `binlog diff`.
+    Diff {
+        /// Log of the flight to compare against.
+        baseline: String,
+        /// Log of the flight under test.
+        candidate: String,
+        /// Tolerance, battery profile and cell count.
+        options: DiffOptions,
         /// Print JSON instead of text.
         json: bool,
     },
@@ -118,13 +142,14 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
     match command.as_str() {
         "-h" | "--help" | "help" => return Ok(Command::Help),
         "-V" | "--version" => return Ok(Command::Version),
-        "summary" | "health" | "export" => {}
+        "summary" | "health" | "diff" | "export" => {}
         other => return usage(format!("unknown command '{other}'")),
     }
 
-    let mut file: Option<String> = None;
+    let mut files: Vec<String> = Vec::new();
     let mut strict = false;
     let mut json = false;
+    let mut tolerance: Option<String> = None;
     let mut battery: Option<String> = None;
     let mut cells: Option<String> = None;
     let mut types: Option<String> = None;
@@ -141,6 +166,7 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
         let allowed: &[&str] = match command.as_str() {
             "summary" => &["--json"],
             "health" => &["--strict", "--json", "--battery", "--cells"],
+            "diff" => &["--json", "--battery", "--cells", "--tolerance"],
             _ => &["--type", "--format", "--output"],
         };
         match flag {
@@ -156,7 +182,7 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
                 }
                 json = true;
             }
-            "--battery" | "--cells" | "--type" | "--format" | "--output" => {
+            "--battery" | "--cells" | "--tolerance" | "--type" | "--format" | "--output" => {
                 let value = match inline.or_else(|| rest.next().cloned()) {
                     Some(value) => value,
                     None => return usage(format!("{flag} needs a value")),
@@ -164,6 +190,7 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
                 let slot = match flag {
                     "--battery" => &mut battery,
                     "--cells" => &mut cells,
+                    "--tolerance" => &mut tolerance,
                     "--type" => &mut types,
                     "--format" => &mut format,
                     _ => &mut output,
@@ -173,41 +200,75 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
                 }
             }
             _ => {
-                if file.replace(arg.clone()).is_some() {
+                let wanted = if command == "diff" { 2 } else { 1 };
+                if files.len() == wanted {
                     return usage(format!("unexpected argument '{arg}'"));
                 }
+                files.push(arg.clone());
             }
         }
     }
-    let Some(file) = file else {
-        return usage(format!("'{command}' needs a log file"));
+    let mut files = files.into_iter();
+    let Some(file) = files.next() else {
+        return usage(match command.as_str() {
+            "diff" => String::from("'diff' needs two log files: <baseline.bin> <candidate.bin>"),
+            _ => format!("'{command}' needs a log file"),
+        });
+    };
+
+    let health_options = |battery: Option<String>, cells: Option<String>| {
+        let name = battery.as_deref().unwrap_or("lipo");
+        let Some(profile) = BatteryProfile::by_name(name) else {
+            return usage(format!(
+                "unknown battery profile '{name}': choose from {}",
+                PROFILE_NAMES.join(", ")
+            ));
+        };
+        let cells = match cells {
+            None => None,
+            Some(text) => match text.parse::<u32>() {
+                Ok(n) if (1..=32).contains(&n) => Some(n),
+                _ => {
+                    return usage(format!(
+                        "--cells must be a number from 1 to 32, got '{text}'"
+                    ))
+                }
+            },
+        };
+        Ok(HealthOptions { profile, cells })
     };
 
     match command.as_str() {
         "summary" => Ok(Command::Summary { file, json }),
-        "health" => {
-            let name = battery.as_deref().unwrap_or("lipo");
-            let Some(profile) = BatteryProfile::by_name(name) else {
-                return usage(format!(
-                    "unknown battery profile '{name}': choose from {}",
-                    PROFILE_NAMES.join(", ")
-                ));
+        "health" => Ok(Command::Health {
+            file,
+            options: health_options(battery, cells)?,
+            strict,
+            json,
+        }),
+        "diff" => {
+            let Some(candidate) = files.next() else {
+                return usage("'diff' needs two log files: <baseline.bin> <candidate.bin>");
             };
-            let cells = match cells {
-                None => None,
-                Some(text) => match text.parse::<u32>() {
-                    Ok(n) if (1..=32).contains(&n) => Some(n),
+            let tolerance_pct = match tolerance {
+                None => DEFAULT_TOLERANCE_PCT,
+                Some(text) => match text.trim_end_matches('%').parse::<f64>() {
+                    Ok(pct) if (0.0..=MAX_TOLERANCE_PCT).contains(&pct) => pct,
                     _ => {
                         return usage(format!(
-                            "--cells must be a number from 1 to 32, got '{text}'"
+                            "--tolerance must be a percentage from 0 to {MAX_TOLERANCE_PCT}, \
+                             got '{text}'"
                         ))
                     }
                 },
             };
-            Ok(Command::Health {
-                file,
-                options: HealthOptions { profile, cells },
-                strict,
+            Ok(Command::Diff {
+                baseline: file,
+                candidate,
+                options: DiffOptions {
+                    health: health_options(battery, cells)?,
+                    tolerance_pct,
+                },
                 json,
             })
         }
@@ -330,9 +391,16 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
         }
     };
     match command {
-        Command::Help => finish(stdout.write_all(USAGE.as_bytes()), stderr),
+        // Flushed here, like every report, so that a write error is seen
+        // and turned into an exit code instead of being lost at exit.
+        Command::Help => finish(
+            stdout
+                .write_all(USAGE.as_bytes())
+                .and_then(|()| stdout.flush()),
+            stderr,
+        ),
         Command::Version => finish(
-            writeln!(stdout, "binlog {}", env!("CARGO_PKG_VERSION")),
+            writeln!(stdout, "binlog {}", env!("CARGO_PKG_VERSION")).and_then(|()| stdout.flush()),
             stderr,
         ),
         Command::Summary { file, json } => {
@@ -371,6 +439,50 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
                 EXIT_STRICT
             } else {
                 status
+            }
+        }
+        Command::Diff {
+            baseline,
+            candidate,
+            options,
+            json,
+        } => {
+            let Some(baseline_data) = read_log(&baseline, stderr) else {
+                return EXIT_FAILURE;
+            };
+            let Some(candidate_data) = read_log(&candidate, stderr) else {
+                return EXIT_FAILURE;
+            };
+            let report = diff::compare(
+                &baseline_data,
+                &baseline,
+                &candidate_data,
+                &candidate,
+                &options,
+            );
+            // A file without a single record is not a log. Comparing it
+            // would find "no regression" in nothing, so it is an input
+            // error rather than a pass.
+            for side in [&report.baseline, &report.candidate] {
+                if side.parse.records_parsed == 0 {
+                    let _ = writeln!(
+                        stderr,
+                        "binlog: {} holds no DataFlash records: nothing to compare",
+                        side.file.path
+                    );
+                    return EXIT_FAILURE;
+                }
+            }
+            let result = if json {
+                print_json(&report, stdout)
+            } else {
+                stdout
+                    .write_all(diff::render_text(&report).as_bytes())
+                    .and_then(|()| stdout.flush())
+            };
+            match finish(result, stderr) {
+                EXIT_OK if report.is_regression() => EXIT_REGRESSION,
+                code => code,
             }
         }
         Command::Export {
@@ -420,6 +532,15 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
                             let _ =
                                 writeln!(stderr, "binlog: warning: no {name} records in {file}");
                         }
+                    }
+                    if outcome.layout_mismatch_rows > 0 {
+                        let _ = writeln!(
+                            stderr,
+                            "binlog: warning: left out {} records whose columns differ from \
+                             the CSV header (the log redefines the message type); \
+                             --format jsonl keeps them",
+                            outcome.layout_mismatch_rows
+                        );
                     }
                     if let Some(path) = &output {
                         let _ = writeln!(
@@ -581,6 +702,69 @@ mod tests {
     }
 
     #[test]
+    fn diff_command() {
+        let Ok(Command::Diff {
+            baseline,
+            candidate,
+            options,
+            json,
+        }) = parse_line("diff a.bin b.bin")
+        else {
+            panic!("expected a diff command");
+        };
+        assert_eq!((baseline.as_str(), candidate.as_str()), ("a.bin", "b.bin"));
+        assert!(!json);
+        assert_eq!(options, DiffOptions::default());
+        assert_eq!(options.tolerance_pct, 25.0);
+
+        let Ok(Command::Diff {
+            baseline,
+            candidate,
+            options,
+            json,
+        }) = parse_line("diff --json a.bin --tolerance=10% --battery liion b.bin --cells 6")
+        else {
+            panic!("expected a diff command");
+        };
+        assert_eq!((baseline.as_str(), candidate.as_str()), ("a.bin", "b.bin"));
+        assert!(json);
+        assert_eq!(options.tolerance_pct, 10.0);
+        assert_eq!(
+            (options.health.profile.name, options.health.cells),
+            ("liion", Some(6))
+        );
+        let Ok(Command::Diff { options, .. }) = parse_line("diff a b --tolerance 0") else {
+            panic!("expected a diff command");
+        };
+        assert_eq!(options.tolerance_pct, 0.0);
+
+        for line in ["diff", "diff a.bin"] {
+            let err = parse_line(line).unwrap_err();
+            assert!(err.0.contains("needs two log files"), "{line}: {err}");
+        }
+        assert!(parse_line("diff a b c")
+            .unwrap_err()
+            .0
+            .contains("unexpected argument 'c'"));
+        for bad in ["-1", "1001", "nan", "inf", "ten", ""] {
+            let err = parse(&[
+                "diff".into(),
+                "a".into(),
+                "b".into(),
+                "--tolerance".into(),
+                bad.into(),
+            ])
+            .unwrap_err();
+            assert!(err.0.contains("--tolerance must be"), "{bad}: {err}");
+        }
+        assert!(parse_line("diff a b --battery nimh").is_err());
+        assert!(parse_line("diff a b --cells 0").is_err());
+        assert!(parse_line("diff a b --type BAT").is_err());
+        assert!(parse_line("summary a.bin --tolerance 5").is_err());
+        assert!(parse_line("health a.bin --tolerance 5").is_err());
+    }
+
+    #[test]
     fn help_version_and_errors() {
         assert_eq!(parse_line("--help"), Ok(Command::Help));
         assert_eq!(parse_line("-h"), Ok(Command::Help));
@@ -633,7 +817,10 @@ mod tests {
         for needle in [
             "summary",
             "health",
+            "diff",
             "export",
+            "--tolerance",
+            "diff: the candidate regressed",
             "--battery",
             "--cells",
             "--type",

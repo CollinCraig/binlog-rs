@@ -1,9 +1,9 @@
 //! `binlog summary`: what is in a log.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use binlog_core::{FormatDef, Reader};
+use binlog_core::{FormatDef, Reader, Value};
 use serde::Serialize;
 
 use crate::common::{
@@ -133,7 +133,7 @@ enum Kind {
     Mode { mode: usize, reason: Option<usize> },
     Err { subsystem: usize, code: usize },
     Ev { id: usize },
-    Parm { name: usize },
+    Parm { name: usize, value: Option<usize> },
     Msg { text: usize },
 }
 
@@ -161,7 +161,10 @@ impl Plan {
                 .zip(index("ECode"))
                 .map(|(subsystem, code)| Kind::Err { subsystem, code }),
             "EV" => index("Id").map(|id| Kind::Ev { id }),
-            "PARM" => index("Name").map(|name| Kind::Parm { name }),
+            "PARM" => index("Name").map(|name| Kind::Parm {
+                name,
+                value: index("Value"),
+            }),
             "MSG" => index("Message").map(|text| Kind::Msg { text }),
             _ => None,
         };
@@ -176,18 +179,50 @@ impl Plan {
     }
 }
 
+/// The value of a `PARM` record as `f64`.
+///
+/// Parameters are logged as `f32`. Widening one gives digits nobody typed
+/// (0.135 becomes 0.13500000536441803), so the value goes through the
+/// shortest decimal that reads back as the same `f32`.
+fn parameter_value(value: Value<'_>) -> Option<f64> {
+    match value {
+        Value::F32(v) if v.is_finite() => v.to_string().parse().ok(),
+        other => other.as_f64(),
+    }
+}
+
+/// A summary together with the parameter values of the log.
+#[derive(Debug, Clone)]
+pub struct Scan {
+    /// The summary report.
+    pub report: SummaryReport,
+    /// The last logged value of every parameter, by name. A parameter
+    /// whose `PARM` records carry no readable value maps to NaN.
+    pub parameters: BTreeMap<String, f64>,
+}
+
 /// Reads a log image and builds its summary.
 pub fn summarize(data: &[u8], path: &str) -> SummaryReport {
+    scan(data, path).report
+}
+
+/// Reads a log image once and returns its summary and parameter values.
+pub fn scan(data: &[u8], path: &str) -> Scan {
     let mut reader = Reader::new(data);
     let mut plans: Vec<Option<Plan>> = Vec::new();
     let mut time = TimeRange::default();
-    let mut modes: Vec<(u64, u64, Option<u64>)> = Vec::new();
-    let mut errors: Vec<(u64, u64, u64)> = Vec::new();
-    let mut events: Vec<(u64, u64)> = Vec::new();
+    let mut modes: Vec<(Option<u64>, u64, Option<u64>)> = Vec::new();
+    let mut errors: Vec<(Option<u64>, u64, u64)> = Vec::new();
+    let mut events: Vec<(Option<u64>, u64)> = Vec::new();
     let mut parm_total = 0u64;
-    let mut parm_names: HashSet<&[u8]> = HashSet::new();
+    let mut parms: HashMap<&[u8], f64> = HashMap::new();
     let mut firmware: Option<String> = None;
     let mut vehicle: Option<Vehicle> = None;
+    // Timestamp of the latest record that carries one. Old logs write
+    // MODE, ERR and EV without a time column; such a record happened at
+    // about the time of the timestamped record before it, or at the start
+    // of the log if there is none before it.
+    let mut latest: Option<u64> = None;
 
     while let Some(record) = reader.next_record() {
         let format = record.format();
@@ -200,8 +235,9 @@ pub fn summarize(data: &[u8], path: &str) -> SummaryReport {
         let stamp = plan.time.and_then(|field| field.read(&record));
         if let Some(stamp) = stamp {
             time.add(stamp);
+            latest = Some(stamp);
         }
-        let stamp = stamp.unwrap_or(0);
+        let stamp = stamp.or(latest);
         match plan.kind {
             Kind::Other => {}
             Kind::Mode { mode, reason } => {
@@ -219,11 +255,12 @@ pub fn summarize(data: &[u8], path: &str) -> SummaryReport {
                     events.push((stamp, id));
                 }
             }
-            Kind::Parm { name } => {
+            Kind::Parm { name, value } => {
                 parm_total += 1;
                 // The name is a slice of the log buffer: nothing is copied.
                 if let Some(name) = record.bytes(name) {
-                    parm_names.insert(name);
+                    let value = value.and_then(|v| record.value(v));
+                    parms.insert(name, value.and_then(parameter_value).unwrap_or(f64::NAN));
                 }
             }
             Kind::Msg { text } => {
@@ -255,8 +292,15 @@ pub fn summarize(data: &[u8], path: &str) -> SummaryReport {
     let mut messages: Vec<MessageCount> = by_name.into_values().collect();
     messages.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
 
+    let unique = parms.len() as u64;
+    let parameters: BTreeMap<String, f64> = parms
+        .into_iter()
+        .map(|(name, value)| (String::from_utf8_lossy(name).into_owned(), value))
+        .collect();
+
+    let start = time.first().unwrap_or(0);
     let since = |stamp: u64| round_to(time.since_start_s(stamp), 6);
-    SummaryReport {
+    let report = SummaryReport {
         schema_version: SCHEMA_VERSION,
         tool: ToolInfo::current(),
         command: "summary",
@@ -277,6 +321,7 @@ pub fn summarize(data: &[u8], path: &str) -> SummaryReport {
         firmware,
         mode_transitions: modes
             .into_iter()
+            .map(|(stamp, mode, reason)| (stamp.unwrap_or(start), mode, reason))
             .map(|(stamp, mode, reason)| ModeTransition {
                 time_us: stamp,
                 time_s: since(stamp),
@@ -288,6 +333,7 @@ pub fn summarize(data: &[u8], path: &str) -> SummaryReport {
             .collect(),
         errors: errors
             .into_iter()
+            .map(|(stamp, subsystem, code)| (stamp.unwrap_or(start), subsystem, code))
             .map(|(stamp, subsystem, code)| ErrorEvent {
                 time_us: stamp,
                 time_s: since(stamp),
@@ -299,6 +345,7 @@ pub fn summarize(data: &[u8], path: &str) -> SummaryReport {
             .collect(),
         events: events
             .into_iter()
+            .map(|(stamp, id)| (stamp.unwrap_or(start), id))
             .map(|(stamp, id)| Event {
                 time_us: stamp,
                 time_s: since(stamp),
@@ -308,9 +355,10 @@ pub fn summarize(data: &[u8], path: &str) -> SummaryReport {
             .collect(),
         parameters: ParameterInfo {
             total: parm_total,
-            unique: parm_names.len() as u64,
+            unique,
         },
-    }
+    };
+    Scan { report, parameters }
 }
 
 /// One word for the state of a log: `clean`, `truncated` (only an
@@ -636,6 +684,53 @@ mod tests {
         let report = summarize(&bytes, "cut.bin");
         assert_eq!(parse_status(&report.parse), "truncated");
         assert_eq!(report.total_records, 122);
+    }
+
+    #[test]
+    fn records_without_a_time_column_take_the_time_before_them() {
+        // Logs from before TimeUS: MODE, ERR and EV have no time column.
+        // They used to be stamped 0, which reported them at minus the boot
+        // time: "-100.000 s" for a log that starts 100 s after boot.
+        let mut log = LogBuilder::new();
+        log.add_format(10, "GPS", "IB", "TimeMS,Status").unwrap();
+        log.add_format(11, "MODE", "MH", "Mode,ThrCrs").unwrap();
+        log.add_format(12, "ERR", "BB", "Subsys,ECode").unwrap();
+        log.add_format(13, "EV", "B", "Id").unwrap();
+        log.add_record(11, &[Val::UInt(0), Val::UInt(500)]).unwrap();
+        log.add_record(10, &[Val::UInt(100_000), Val::UInt(3)])
+            .unwrap();
+        log.add_record(13, &[Val::UInt(10)]).unwrap();
+        log.add_record(10, &[Val::UInt(130_000), Val::UInt(3)])
+            .unwrap();
+        log.add_record(11, &[Val::UInt(5), Val::UInt(500)]).unwrap();
+        log.add_record(12, &[Val::UInt(6), Val::UInt(1)]).unwrap();
+        log.add_record(10, &[Val::UInt(160_000), Val::UInt(3)])
+            .unwrap();
+        let report = summarize(&log.finish(), "old.bin");
+        assert_eq!(report.time.duration_s, Some(60.0));
+        let modes: Vec<(u64, f64)> = report
+            .mode_transitions
+            .iter()
+            .map(|m| (m.time_us, m.time_s))
+            .collect();
+        // Before the first timestamp nothing is known: the start of the log.
+        assert_eq!(modes, [(100_000_000, 0.0), (130_000_000, 30.0)]);
+        assert_eq!(report.events[0].time_s, 0.0);
+        assert_eq!(report.errors[0].time_s, 30.0);
+        assert!(!render_text(&report).contains("    -"));
+    }
+
+    #[test]
+    fn scan_returns_the_last_value_of_every_parameter() {
+        let scan = scan(&flight(), "flight.bin");
+        let values: Vec<(&str, f64)> = scan
+            .parameters
+            .iter()
+            .map(|(name, value)| (name.as_str(), *value))
+            .collect();
+        assert_eq!(values, [("A", 3.0), ("B", 4.0), ("C", 2.0)]);
+        assert_eq!(scan.report.parameters.unique, 3);
+        assert_eq!(scan.report.parameters.total, 5);
     }
 
     #[test]

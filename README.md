@@ -97,18 +97,24 @@ Combined:  WARN
   ! voltage_dips: 10.00% dip_time_us=100000
 ```
 
+The minimum supported Rust version is 1.85. CI builds and tests on stable and
+on 1.85, for x86_64 and for `aarch64-unknown-linux-gnu` (the Raspberry Pi 5
+target, on an arm64 runner).
+
 The workspace has two crates:
 
 | Crate | Kind | Dependencies | Purpose |
 |---|---|---|---|
 | `crates/binlog-core` | library `binlog_core` | none | DataFlash framing, schema, zero-copy records, recovery |
-| `crates/binlog-cli` | binary `binlog`, library `binlog_cli` | `serde`, `serde_json` | `summary`, `health`, `export` |
+| `crates/binlog-cli` | binary `binlog`, library `binlog_cli` | `serde`, `serde_json` | `summary`, `health`, `diff`, `export` |
 
 ## Command line
 
 ```text
 binlog summary <file.bin> [--json]
 binlog health  <file.bin> [--battery <profile>] [--cells <N>] [--json] [--strict]
+binlog diff    <baseline.bin> <candidate.bin> [--tolerance <PCT>]
+               [--battery <profile>] [--cells <N>] [--json]
 binlog export  <file.bin> --type <TYPE[,TYPE...]> --format <csv|jsonl> [--output <path>]
 binlog --help | --version
 ```
@@ -122,6 +128,7 @@ Exit codes:
 * `2`: invalid command line
 * `3`: `combined` verdict (`overall` plus `triage`) is `warn` or `fail` when
   `--strict` is set
+* `3`: `diff` found a regression (`diff` exits `0` when there is none)
 
 Missing telemetry (`no_data`) and parse damage do not trigger exit `3` on
 their own. Note that `parse.clean` is `false` even for a benign power-off
@@ -236,6 +243,90 @@ Options:
 * `--strict` prints the report normally and applies exit code `3` (see
   [Command line](#command-line)).
 
+### diff
+
+`diff` runs the `summary` and `health` analyses on two logs and sets the
+results side by side. It is made for CI and for the field: fly, change a
+tune or a part, fly again, and let the exit code say whether the airframe
+got worse.
+
+```text
+$ binlog diff baseline.bin candidate.bin
+Baseline:  baseline.bin (ArduCopter V4.6.0 (abcdef12), 300.0 s, overall PASS)
+Candidate: candidate.bin (ArduCopter V4.6.0 (abcdef12), 300.0 s, overall FAIL)
+Result:    REGRESSION (11 found, tolerance 25 %)
+  ! vibration verdict: pass -> warn
+  ! ekf verdict: pass -> warn
+  ! battery verdict: pass -> fail
+  ! vibration.max_vibe_ms2: 12 -> 41 m/s/s (+29, +241.67 %; allowed 3)
+  ! vibration.max_accel_rms_ms2: 0.5643 -> 1.8339 m/s/s (+1.2696, +224.99 %; allowed 0.2)
+  ! vibration.fft.dominant_amp_ms2: 0.8053 -> 2.6171 m/s/s (+1.8118, +225 %; allowed 0.2013)
+  ! ekf.sv_peak: 0.25 -> 0.62 ratio (+0.37, +148 %; allowed 0.0625)
+  ! battery.ir_per_cell_mohm: 5.5 -> 11.75 mOhm (+6.25, +113.64 %; allowed 1.375)
+  ! battery.sag_v_per_cell: 0.289 -> 0.524 V (+0.235, +81.31 %; allowed 0.0722)
+  ! battery.min_cell_v: 3.858 -> 3.621 V (-0.237, -6.14 %; allowed 0.15)
+  ! error EKFCHECK (16) code 2 BAD_VARIANCE: 0 -> 1 occurrences
+
+Verdicts:
+  vibration     pass -> warn     worse
+  ekf           pass -> warn     worse
+  battery       pass -> fail     worse
+
+Metrics:
+  metric                            baseline  candidate      delta   percent  status
+  flight.duration_s                 299.9975   299.9975          0         0  unchanged [s]
+  vibration.max_vibe_ms2                  12         41        +29   +241.67  regressed [m/s/s]
+  ...
+
+Strongest spectrum peak per axis:
+  x: 80.0 Hz at 0.8053 m/s/s -> 80.0 Hz at 2.6171 m/s/s
+  ...
+
+Parameters: 2 changed, 0 added, 0 removed, 2 unchanged
+  ~ ATC_RAT_PIT_P    0.135 -> 0.18
+  ~ ATC_RAT_RLL_P    0.135 -> 0.18
+
+$ echo $?
+3
+```
+
+(The two logs of this example are synthetic.)
+
+A **regression** is one of three things:
+
+1. A subsystem verdict that got worse: `pass` to `warn`, `warn` to `fail`.
+2. A graded metric that moved in its bad direction by more than its
+   allowance. The allowance is `--tolerance` percent of the baseline value
+   (default 25), but never less than the noise floor of the metric.
+3. An error (`ERR` record with a non-zero code) that occurs more often in the
+   candidate than in the baseline. Code 0 means "error resolved" and never
+   counts.
+
+| Metric | Worse when | Noise floor |
+|---|---|---|
+| `vibration.max_vibe_ms2` | higher | 2 m/s/s |
+| `vibration.max_accel_rms_ms2` | higher | 0.2 m/s/s |
+| `vibration.clip_count` | higher | any new event |
+| `vibration.fft.dominant_amp_ms2` | higher | 0.05 m/s/s |
+| `ekf.sv_peak`, `sp_peak`, `sh_peak`, `sm_peak` | higher | 0.05 |
+| `ekf.lane_switches` | higher | any new switch |
+| `battery.ir_per_cell_mohm` | higher | 0.5 mOhm |
+| `battery.sag_v_per_cell` | higher | 0.03 V |
+| `battery.min_cell_v` | lower | fixed 0.15 V, no percentage |
+
+Everything else is reported but never fails the comparison: the flight
+duration, the frequency of the dominant spectrum peak, peak and mean
+current, charge used, mode and event counts, and the parameters that were
+changed, added or removed. If a subsystem has data in only one of the logs,
+or the firmware differs, the report says so in `notes`.
+
+* `--battery` and `--cells` apply to both logs, as in `health`.
+* The report holds no clock time and nothing in random order: the same two
+  files give the same bytes on every run.
+* A file without a single DataFlash record is an input error (exit code 1),
+  not a comparison that passes.
+* Both logs are read with the two analyses running on separate threads.
+
 ### export
 
 ```text
@@ -259,6 +350,11 @@ $ binlog export flight.bin --type IMU,VIBE --format jsonl --output imu_vibe.json
 * CSV requires exactly one message type because columns differ per type.
   `--type BAT,VIBE --format csv` exits with code `2`. JSON Lines accepts any
   number of comma-separated types and preserves log order.
+* A CSV file has one header row. If the log redefines the message type with
+  other columns (two logs joined into one file, or a damaged `FMT` record),
+  the records of the other layout are left out and a warning on standard
+  error says how many. JSON Lines names every column in every row and keeps
+  them all.
 * If a requested message type has zero records in the log, `binlog` prints a
   warning to standard error and exits `0`.
 * 32-bit floats use shortest round-trip formatting (`12.6`, not
@@ -381,7 +477,7 @@ It is reported alongside the autopilot's `BAT.Res` only when current span
 
 ## JSON output
 
-`summary --json` and `health --json` print one JSON object with
+`summary --json`, `health --json` and `diff --json` each print one JSON object with
 `schema_version: 1`. `schema_version` increments only when a field is removed,
 renamed, or changes meaning. New fields may be added without bumping it, so
 consumers should ignore unknown keys.
@@ -579,7 +675,89 @@ Notes for consumers:
 * `t_peak_s` and `t_min_s` are seconds since boot (`TimeUS / 1e6`).
   `triage.events[].time_us` and `triage.dip_time_us` are boot microseconds
   (`dip_time_us` is `null` unless the worst voltage drop reaches 10%).
-* Legacy logs with `TimeMS` instead of `TimeUS` are converted to microseconds.
+* Legacy logs with `TimeMS` instead of `TimeUS` are converted to microseconds. A
+  `MODE`, `ERR` or `EV` record without a time column of its own takes the
+  time of the timestamped record before it.
+* Non-finite samples (NaN, infinity) are left out of the vibration and
+  battery statistics; a gap in the current or in the charge counter holds
+  the last valid value.
+
+### diff
+
+```json
+{
+  "schema_version": 1,
+  "tool": { "name": "binlog", "version": "0.2.0" },
+  "command": "diff",
+  "baseline": {
+    "file": { "path": "baseline.bin", "size_bytes": 13300058 },
+    "parse": { "...": "as in summary" },
+    "duration_s": 299.9975,
+    "vehicle": "copter",
+    "firmware": "ArduCopter V4.6.0 (abcdef12)",
+    "overall": "pass",
+    "verdicts": { "vibration": "pass", "ekf": "pass", "battery": "pass" }
+  },
+  "candidate": { "...": "same layout as baseline" },
+  "tolerance_pct": 25.0,
+  "result": "regression",
+  "regressions": ["vibration verdict: pass -> warn", "..."],
+  "notes": [],
+  "verdicts": [
+    { "subsystem": "vibration", "baseline": "pass", "candidate": "warn", "change": "worse" }
+  ],
+  "metrics": [
+    {
+      "id": "vibration.max_vibe_ms2",
+      "unit": "m/s/s",
+      "direction": "higher_is_worse",
+      "baseline": 12.0,
+      "candidate": 41.0,
+      "delta": 29.0,
+      "delta_pct": 241.67,
+      "allowed_delta": 3.0,
+      "status": "regressed"
+    }
+  ],
+  "fft_peaks": [
+    {
+      "axis": "x",
+      "baseline": { "freq_hz": 79.995, "psd": 0.51860157, "amp_ms2": 0.80525 },
+      "candidate": { "freq_hz": 79.995, "psd": 5.47772906, "amp_ms2": 2.61707 },
+      "shift_hz": 0.0,
+      "amp_delta_ms2": 1.81182
+    }
+  ],
+  "errors": [
+    { "subsystem": 16, "subsystem_name": "EKFCHECK", "code": 2, "code_name": "BAD_VARIANCE", "baseline": 0, "candidate": 1 }
+  ],
+  "modes": [{ "id": 5, "name": "LOITER", "baseline": 1, "candidate": 1 }],
+  "events": [],
+  "parameters": {
+    "comparable": true,
+    "baseline_count": 4,
+    "candidate_count": 4,
+    "unchanged": 2,
+    "changed": [
+      { "name": "ATC_RAT_PIT_P", "baseline": 0.135, "candidate": 0.18 },
+      { "name": "ATC_RAT_RLL_P", "baseline": 0.135, "candidate": 0.18 }
+    ],
+    "added": [],
+    "removed": []
+  }
+}
+```
+
+* `result` is `pass` or `regression`; it is `regression` exactly when
+  `regressions` is not empty, and the exit code is then 3.
+* `status` is `improved`, `unchanged`, `regressed`, `changed` (a neutral
+  metric that moved by more than its allowance) or `not_comparable` (one of
+  the logs does not have the metric; its value is then `null`).
+* `diff` compares the core subsystems (`vibration`, `ekf`, `battery`). The
+  `triage` checks and the `combined` verdict of `health` are not part of the
+  comparison.
+* `change` is `same`, `better`, `worse`, `data_lost` or `data_gained`.
+* Parameter values are the last value logged for each name.
 
 ### Using it from Python
 
@@ -689,6 +867,10 @@ cargo run --release -p binlog-core --example throughput -- flight.bin
  summary                     health            export
  counts, modes,       VIBE / IMU FFT,       CSV / JSON Lines
  errors, events       EKF, battery, triage  through BufWriter
+     |                          |
+     +------------+-------------+
+                  |
+                diff   (both analyses on two logs, compared)
 ```
 
 ### Framing and schema
@@ -774,6 +956,9 @@ Notes:
   signed byte, which differs only for mode numbers above 127.
 * Non-UTF-8 strings are returned as `Value::Bytes`; exporters write them as
   Latin-1.
+* A text that fills its field and ends in the middle of a multi-byte UTF-8
+  character was cut to the field width by the autopilot. It decodes as a
+  string without the cut character.
 * Strings stop at the first NUL byte, matching `pymavlink`. `Record::raw_field`
   returns the full untrimmed, unscaled bytes of any field (used for binary
   columns such as `FILE.Data`).
@@ -796,8 +981,29 @@ logs covering:
 * flight-triage checks (compass/current correlation, timeline events including
   nonzero `FAILSAFE_FENCE` breach bitmasks, voltage dips, copter PWM ceiling
   hits, and `--strict` exit codes),
-* end-to-end `binlog` CLI commands (`summary`, `health`, `export` including
-  same-file `--output` protection, usage and I/O error handling).
+* the comparison rules, exit codes and deterministic JSON of `diff`,
+* end-to-end `binlog` CLI commands (`summary`, `health`, `diff`, `export`
+  including same-file `--output` protection, usage and I/O error handling).
+
+Eleven of the tests are property tests (`crates/binlog-cli/tests/properties.rs`,
+[proptest](https://crates.io/crates/proptest) pinned to 1.6.0). They generate
+arbitrary bytes, bytes salted with sync markers and `FMT` records, and well
+formed logs with random layouts that are then truncated, bit-flipped,
+spliced and padded, and check that:
+
+* reading never panics, in the parser and in `summary`, `health`, `export`
+  and `diff`, including on NaN, infinite and absurd sensor values;
+* every byte is accounted for:
+  `bytes_total == bytes_parsed + resync_bytes_skipped + truncated_tail_bytes`,
+  with `bytes_parsed` equal to the sum of the records handed out;
+* a log cut at any byte loses only the cut record, and garbage between two
+  records costs no record;
+* every report serialises to JSON that parses, and a log never regresses
+  against itself.
+
+They live in the CLI crate so that `binlog-core` keeps an empty dependency
+list, dev-dependencies included; CI checks that with `cargo tree`. For a
+longer soak: `PROPTEST_CASES=100000 cargo test --release --test properties`.
 
 ### Historical SITL cross-check (v0.1.0, unbundled log)
 

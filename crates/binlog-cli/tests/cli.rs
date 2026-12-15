@@ -1251,3 +1251,185 @@ fn strict_uses_combined_for_core_and_triage_only_faults() {
         assert_eq!(out.status.code(), Some(exit));
     }
 }
+
+/// A short flight for `binlog diff`: 10 Hz VIBE with the given Z level,
+/// parameters and errors.
+fn diff_log(vibe_z: f64, gain: f64, errors: u64) -> Vec<u8> {
+    let mut log = LogBuilder::new();
+    log.add_format(10, "MSG", "QZ", "TimeUS,Message").unwrap();
+    log.add_format(11, "PARM", "QNff", "TimeUS,Name,Value,Default")
+        .unwrap();
+    log.add_format(14, "ERR", "QBB", "TimeUS,Subsys,ECode")
+        .unwrap();
+    log.add_format(16, "VIBE", "QBfffI", "TimeUS,IMU,VibeX,VibeY,VibeZ,Clip")
+        .unwrap();
+    let banner = Val::Str("ArduCopter V4.6.0 (abcdef12)");
+    log.add_record(10, &[Val::UInt(1_000_000), banner]).unwrap();
+    for (name, value) in [("ATC_RAT_RLL_P", gain), ("LOG_BITMASK", 65535.0)] {
+        let row = [
+            Val::UInt(1_000_000),
+            Val::Str(name),
+            Val::Float(value),
+            Val::Float(0.0),
+        ];
+        log.add_record(11, &row).unwrap();
+    }
+    for i in 0..errors {
+        let row = [Val::UInt(2_000_000 + i), Val::UInt(16), Val::UInt(2)];
+        log.add_record(14, &row).unwrap();
+    }
+    for i in 0..100u64 {
+        let row = [
+            Val::UInt(1_000_000 + i * 100_000),
+            Val::UInt(0),
+            Val::Float(2.0),
+            Val::Float(3.0),
+            Val::Float(vibe_z),
+            Val::UInt(0),
+        ];
+        log.add_record(16, &row).unwrap();
+    }
+    log.finish()
+}
+
+#[test]
+fn diff_exit_codes_and_json() {
+    let baseline = TempFile::new("diff-base.bin", &diff_log(8.0, 0.135, 0));
+    let same = TempFile::new("diff-same.bin", &diff_log(8.0, 0.135, 0));
+    let worse = TempFile::new("diff-worse.bin", &diff_log(45.0, 0.2, 1));
+
+    // No regression: exit 0, in text and in JSON.
+    let output = binlog(&["diff", baseline.path(), same.path()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("Result:    PASS (no regression, tolerance 25 %)"));
+    assert!(text.contains("Parameters: 0 changed, 0 added, 0 removed, 2 unchanged"));
+    assert!(stderr(&output).is_empty());
+    let report = json(&binlog(&["diff", baseline.path(), same.path(), "--json"]));
+    assert_eq!(report["result"], "pass");
+    assert_eq!(report["regressions"].as_array().unwrap().len(), 0);
+
+    // A regression: exit 3, the report still complete on standard output.
+    let output = binlog(&["diff", baseline.path(), worse.path()]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("Result:    REGRESSION (3 found, tolerance 25 %)"),
+        "{text}"
+    );
+    assert!(text.contains("  ! vibration verdict: pass -> warn"));
+    assert!(text.contains("  ~ ATC_RAT_RLL_P    0.135 -> 0.2"));
+    assert!(stderr(&output).is_empty());
+
+    let output = binlog(&["diff", baseline.path(), worse.path(), "--json"]);
+    assert_eq!(output.status.code(), Some(3));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("stdout is JSON");
+    assert_eq!(
+        keys(&report),
+        [
+            "baseline",
+            "candidate",
+            "command",
+            "errors",
+            "events",
+            "fft_peaks",
+            "metrics",
+            "modes",
+            "notes",
+            "parameters",
+            "regressions",
+            "result",
+            "schema_version",
+            "tolerance_pct",
+            "tool",
+            "verdicts",
+        ]
+    );
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["command"], "diff");
+    assert_eq!(report["result"], "regression");
+    assert_eq!(report["baseline"]["file"]["path"], baseline.path());
+    assert_eq!(report["candidate"]["overall"], "warn");
+    assert_eq!(report["errors"][0]["candidate"], 1);
+    assert_eq!(report["parameters"]["changed"][0]["candidate"], 0.2);
+    let vibe = report["metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "vibration.max_vibe_ms2")
+        .unwrap();
+    assert_eq!(
+        keys(vibe),
+        [
+            "allowed_delta",
+            "baseline",
+            "candidate",
+            "delta",
+            "delta_pct",
+            "direction",
+            "id",
+            "status",
+            "unit",
+        ]
+    );
+    assert_eq!(
+        (&vibe["baseline"], &vibe["candidate"]),
+        (&8.0.into(), &45.0.into())
+    );
+    assert_eq!(vibe["status"], "regressed");
+
+    // The same two files give the same bytes, run after run.
+    let again = binlog(&["diff", baseline.path(), worse.path(), "--json"]);
+    assert_eq!(output.stdout, again.stdout);
+
+    // Loosening the tolerance does not hide a verdict or a new error.
+    let output = binlog(&["diff", baseline.path(), worse.path(), "--tolerance", "1000"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(stdout(&output).contains("REGRESSION (2 found"));
+    // The improved direction passes.
+    let output = binlog(&["diff", worse.path(), baseline.path()]);
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn diff_input_and_usage_errors() {
+    let log = TempFile::new("diff-ok.bin", &diff_log(8.0, 0.135, 0));
+    let empty = TempFile::new("diff-empty.bin", b"");
+    let text = TempFile::new("diff-text.bin", b"this is not a DataFlash log\n");
+
+    // Unreadable input: exit 1, whichever side it is.
+    for args in [
+        ["diff", log.path(), "/nonexistent/dir/missing.bin"],
+        ["diff", "/nonexistent/dir/missing.bin", log.path()],
+    ] {
+        let output = binlog(&args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(stderr(&output).contains("cannot read /nonexistent/dir/missing.bin"));
+    }
+    // A file without records is not a log: exit 1, not a silent pass.
+    for other in [&empty, &text] {
+        for args in [
+            ["diff", log.path(), other.path(), "--json"],
+            ["diff", other.path(), log.path(), "--json"],
+        ] {
+            let output = binlog(&args);
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            assert!(output.stdout.is_empty());
+            assert!(stderr(&output).contains("holds no DataFlash records"));
+        }
+    }
+    // Usage errors: exit 2 with the help text.
+    for args in [
+        vec!["diff"],
+        vec!["diff", log.path()],
+        vec!["diff", log.path(), log.path(), log.path()],
+        vec!["diff", log.path(), log.path(), "--tolerance", "lots"],
+        vec!["diff", log.path(), log.path(), "--format", "csv"],
+    ] {
+        let output = binlog(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr(&output).contains("USAGE:"));
+    }
+}

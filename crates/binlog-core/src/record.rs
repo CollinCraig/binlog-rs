@@ -16,6 +16,10 @@ pub enum Value<'a> {
     /// Double precision float (`d`) or a scaled integer (`c`, `C`, `e`, `E`, `L`).
     F64(f64),
     /// String (`n`, `N`, `Z`), cut at the first NUL byte.
+    ///
+    /// A text that ends in the middle of a multi-byte UTF-8 character is cut
+    /// before that character: the autopilot truncates long texts to the
+    /// field width without regard for character boundaries.
     Str(&'a str),
     /// String field whose bytes are not valid UTF-8, cut at the first NUL byte.
     Bytes(&'a [u8]),
@@ -282,16 +286,32 @@ fn decode(payload: &[u8], ty: FieldType, offset: usize) -> Option<Value<'_>> {
         }
         FieldType::Str4 | FieldType::Str16 | FieldType::Str64 => {
             let raw = payload.get(offset..offset.checked_add(ty.size())?)?;
-            let text = trim_nul(raw);
-            match std::str::from_utf8(text) {
-                Ok(s) => Value::Str(s),
-                Err(_) => Value::Bytes(text),
-            }
+            decode_text(raw)
         }
         FieldType::I16Array => {
             Value::I16Array(I16Array(payload.get(offset..offset.checked_add(64)?)?))
         }
     })
+}
+
+/// Decodes a string field from its full width `raw` bytes.
+///
+/// The text ends at the first NUL byte. A text that fills the whole field
+/// and is valid UTF-8 except for an incomplete character at its very end
+/// was truncated to the field width; its valid part is returned. Anything
+/// else that is not UTF-8 is returned as bytes: a NUL padded text that
+/// ends in a lone lead byte is more likely ISO 8859-1 than a cut.
+fn decode_text(raw: &[u8]) -> Value<'_> {
+    let text = trim_nul(raw);
+    let err = match std::str::from_utf8(text) {
+        Ok(s) => return Value::Str(s),
+        Err(err) => err,
+    };
+    let truncated = text.len() == raw.len() && err.error_len().is_none();
+    match text.get(..err.valid_up_to()).map(std::str::from_utf8) {
+        Some(Ok(s)) if truncated => Value::Str(s),
+        _ => Value::Bytes(text),
+    }
 }
 
 /// Converts an IEEE 754 half precision bit pattern to `f32`.
@@ -346,6 +366,38 @@ mod tests {
         assert_eq!(record.get("Missing"), None);
         assert_eq!(record.len(), 3);
         assert!(!record.is_empty());
+    }
+
+    #[test]
+    fn truncated_multibyte_text_keeps_its_valid_part() {
+        // "é" is 0xC3 0xA9 and "€" is 0xE2 0x82 0xAC. A field filled to
+        // its width and cut inside either one used to decode as bytes, so
+        // `as_str` lost all of it.
+        assert_eq!(decode_text(b"caf\xc3"), Value::Str("caf"));
+        assert_eq!(decode_text(b"5 \xe2\x82"), Value::Str("5 "));
+        assert_eq!(decode_text(b"5 \xe2"), Value::Str("5 "));
+        assert_eq!(decode_text(b"\xf0\x9f\x9a"), Value::Str(""));
+        assert_eq!(decode_text("café €".as_bytes()), Value::Str("café €"));
+        assert_eq!(decode_text("café\0\0".as_bytes()), Value::Str("café"));
+        assert_eq!(decode_text(b""), Value::Str(""));
+        assert_eq!(decode_text(b"\0\0"), Value::Str(""));
+        // Not a cut: the text ends before the field does (ISO 8859-1 "é"),
+        // or the invalid byte is not at the end.
+        assert_eq!(decode_text(b"caf\xe9\0"), Value::Bytes(b"caf\xe9"));
+        assert_eq!(decode_text(b"\xc3(abc"), Value::Bytes(b"\xc3(abc"));
+        assert_eq!(decode_text(b"\xffabc\xc3"), Value::Bytes(b"\xffabc\xc3"));
+
+        // A full width field: 62 ASCII bytes and "é" fit, 63 and "é" do not.
+        let def = FormatDef::new(5, "MSG", "Z", "Message").unwrap();
+        let mut payload = [b'x'; 64];
+        payload[62..].copy_from_slice("é".as_bytes());
+        let record = Record::new(&payload, &def, 0);
+        assert_eq!(record.str(0).map(str::len), Some(64));
+        payload[62] = b'x';
+        payload[63] = 0xc3;
+        let record = Record::new(&payload, &def, 0);
+        assert_eq!(record.str(0).map(str::len), Some(63));
+        assert_eq!(record.raw_field(0).map(<[u8]>::len), Some(64));
     }
 
     #[test]

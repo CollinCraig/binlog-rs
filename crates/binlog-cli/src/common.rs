@@ -4,8 +4,8 @@
 use binlog_core::{FormatDef, ParseStats, Record};
 use serde::Serialize;
 
-/// Version of the JSON documents written by `summary --json` and
-/// `health --json`. It changes only when a field is removed or changes
+/// Version of the JSON documents written by `summary --json`,
+/// `health --json` and `diff --json`. It changes only when a field is removed or changes
 /// meaning; new fields may appear without a bump.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -51,9 +51,12 @@ impl Limit {
         Self { warn, fail }
     }
 
-    /// Grades a metric where larger values are worse.
+    /// Grades a metric where larger values are worse. NaN is not a
+    /// measurement and grades as [`Verdict::NoData`], never as a pass.
     pub fn grade_high(&self, value: f64) -> Verdict {
-        if value >= self.fail {
+        if value.is_nan() {
+            Verdict::NoData
+        } else if value >= self.fail {
             Verdict::Fail
         } else if value >= self.warn {
             Verdict::Warn
@@ -62,9 +65,12 @@ impl Limit {
         }
     }
 
-    /// Grades a metric where smaller values are worse.
+    /// Grades a metric where smaller values are worse. NaN grades as
+    /// [`Verdict::NoData`].
     pub fn grade_low(&self, value: f64) -> Verdict {
-        if value < self.fail {
+        if value.is_nan() {
+            Verdict::NoData
+        } else if value < self.fail {
             Verdict::Fail
         } else if value < self.warn {
             Verdict::Warn
@@ -275,6 +281,11 @@ mod tests {
         assert_eq!(low.grade_low(3.49), Verdict::Warn);
         assert_eq!(low.grade_low(3.3), Verdict::Warn);
         assert_eq!(low.grade_low(3.29), Verdict::Fail);
+        // NaN compares false with everything, which used to read as a pass.
+        assert_eq!(high.grade_high(f64::NAN), Verdict::NoData);
+        assert_eq!(low.grade_low(f64::NAN), Verdict::NoData);
+        assert_eq!(high.grade_high(f64::INFINITY), Verdict::Fail);
+        assert_eq!(low.grade_low(f64::NEG_INFINITY), Verdict::Fail);
     }
 
     #[test]

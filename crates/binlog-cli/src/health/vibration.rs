@@ -1,12 +1,13 @@
 //! Vibration: autopilot vibration levels and clipping (`VIBE`),
 //! accelerometer AC RMS (`IMU`, `ACC`) and the accelerometer spectrum.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 
 use crate::common::{median, round_to, Limit, Verdict};
-use crate::fft::{floor_pow2, top_peaks, welch, Spectrum};
+use crate::fft::{floor_pow2, top_peaks, welch};
 
 /// Vibration level (`VIBE.VibeX/Y/Z`, m/s/s), worst axis. ArduPilot's
 /// guidance: below 30 is fine, above 60 nearly always causes problems.
@@ -353,19 +354,35 @@ pub fn ac_rms(values: &[f32], sample_rate: f64) -> Option<f64> {
     Some((sum_sq / count as f64).sqrt())
 }
 
-fn accel_axis(values: &[f32], sample_rate: Option<f64>) -> AccelAxis {
+/// The finite samples of an axis. A failing sensor logs NaN or infinity;
+/// one such sample would otherwise turn every sum after it into NaN.
+fn finite_samples(values: &[f32]) -> Cow<'_, [f32]> {
+    if values.iter().all(|v| v.is_finite()) {
+        Cow::Borrowed(values)
+    } else {
+        Cow::Owned(values.iter().copied().filter(|v| v.is_finite()).collect())
+    }
+}
+
+/// Figures of one axis, and whether its AC RMS could be computed (and so
+/// may be graded). Non-finite samples are left out.
+fn accel_axis(values: &[f32], sample_rate: Option<f64>) -> (AccelAxis, bool) {
+    let values = finite_samples(values);
     let n = values.len().max(1) as f64;
     let mean = values.iter().map(|v| f64::from(*v)).sum::<f64>() / n;
     let peak = values
         .iter()
         .map(|v| f64::from(v.abs()))
         .fold(0.0, f64::max);
-    let rms = sample_rate.and_then(|fs| ac_rms(values, fs)).unwrap_or(0.0);
-    AccelAxis {
+    let rms = sample_rate
+        .and_then(|fs| ac_rms(&values, fs))
+        .filter(|rms| rms.is_finite());
+    let axis = AccelAxis {
         mean: round_to(mean, 4),
-        ac_rms: round_to(rms, 4),
+        ac_rms: round_to(rms.unwrap_or(0.0), 4),
         peak_abs: round_to(peak, 4),
-    }
+    };
+    (axis, rms.is_some())
 }
 
 /// FFT window for a sample rate and signal length: the power of two
@@ -382,13 +399,13 @@ pub fn window_size(sample_rate: f64, samples: usize) -> usize {
     target.min(floor_pow2(samples))
 }
 
-fn axis_spectrum(values: &[f32], sample_rate: f64, window: usize) -> Option<Spectrum> {
-    let samples: Vec<f64> = values
+/// The finite samples of an axis as `f64`, the input of the spectrum.
+fn spectrum_input(values: &[f32]) -> Vec<f64> {
+    values
         .iter()
         .map(|v| f64::from(*v))
         .filter(|v| v.is_finite())
-        .collect();
-    welch(&samples, sample_rate, window.min(floor_pow2(samples.len())))
+        .collect()
 }
 
 /// Computes the spectrum report of one accelerometer.
@@ -397,11 +414,22 @@ pub fn fft_report(source: &'static str, instance: u8, series: &AccelSeries) -> O
     if series.len() < MIN_FFT_SAMPLES {
         return None;
     }
-    let window = window_size(sample_rate, series.len());
+    // One window for all three axes, sized for the axis with the fewest
+    // finite samples, so the bins of the three spectra line up.
+    let inputs = [
+        spectrum_input(&series.x),
+        spectrum_input(&series.y),
+        spectrum_input(&series.z),
+    ];
+    let shortest = inputs.iter().map(Vec::len).min()?;
+    if shortest < MIN_FFT_SAMPLES {
+        return None;
+    }
+    let window = window_size(sample_rate, shortest);
     let spectra = [
-        axis_spectrum(&series.x, sample_rate, window)?,
-        axis_spectrum(&series.y, sample_rate, window)?,
-        axis_spectrum(&series.z, sample_rate, window)?,
+        welch(&inputs[0], sample_rate, window)?,
+        welch(&inputs[1], sample_rate, window)?,
+        welch(&inputs[2], sample_rate, window)?,
     ];
     let nyquist = sample_rate / 2.0;
     // With a low log rate everything is "flight dynamics"; look at all
@@ -538,8 +566,11 @@ pub fn analyze(
             acc.axes[1].stats(),
             acc.axes[2].stats(),
         ];
-        for level in [x, y, z] {
-            max_vibe = Some(max_vibe.map_or(level.peak, |m: f64| m.max(level.peak)));
+        // An axis without a single finite sample has no level to grade.
+        for (level, axis) in [x, y, z].into_iter().zip(&acc.axes) {
+            if axis.n > 0 {
+                max_vibe = Some(max_vibe.map_or(level.peak, |m: f64| m.max(level.peak)));
+            }
         }
         vibe_reports.push(VibeReport {
             imu,
@@ -559,21 +590,25 @@ pub fn analyze(
             continue;
         }
         let rate = series.sample_rate();
-        let report = AccelReport {
+        let axes = [
+            accel_axis(&series.x, rate),
+            accel_axis(&series.y, rate),
+            accel_axis(&series.z, rate),
+        ];
+        for (axis, graded) in axes {
+            if graded {
+                max_rms = Some(max_rms.map_or(axis.ac_rms, |m: f64| m.max(axis.ac_rms)));
+            }
+        }
+        accel_reports.push(AccelReport {
             source,
             instance,
             samples: series.len(),
             sample_rate_hz: rate.map(|r| round_to(r, 3)),
-            x: accel_axis(&series.x, rate),
-            y: accel_axis(&series.y, rate),
-            z: accel_axis(&series.z, rate),
-        };
-        if rate.is_some() && series.len() >= 4 {
-            for axis in [report.x, report.y, report.z] {
-                max_rms = Some(max_rms.map_or(axis.ac_rms, |m: f64| m.max(axis.ac_rms)));
-            }
-        }
-        accel_reports.push(report);
+            x: axes[0].0,
+            y: axes[1].0,
+            z: axes[2].0,
+        });
     }
 
     // Primary accelerometer for the spectrum: the first instance of each
@@ -608,6 +643,8 @@ pub fn analyze(
                 VIBE_LEVEL_LIMIT.warn, VIBE_LEVEL_LIMIT.fail
             ),
         );
+    }
+    if !vibe_reports.is_empty() {
         grade(
             CLIP_LIMIT.grade_high(clip_count as f64),
             format!(
@@ -895,5 +932,59 @@ mod tests {
             series(400.0, 8000, [(40.0, 9.0), (60.0, 1.0), (90.0, 1.0)]),
         );
         assert_eq!(analyze(&empty_vibe, &accel).verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn non_finite_accel_samples_do_not_hide_vibration() {
+        // 6 m/s/s at 60 Hz on every axis is an AC RMS of 4.24: a warning.
+        // One NaN or infinite sample per axis used to turn the moving
+        // average, and with it the RMS, into NaN, which graded as a pass.
+        let mut s = series(400.0, 8000, [(60.0, 6.0); 3]);
+        s.x[100] = f32::NAN;
+        s.y[200] = f32::INFINITY;
+        s.z[300] = f32::NEG_INFINITY;
+        let mut accel = BTreeMap::new();
+        accel.insert(("IMU", 0u8), s);
+        let report = analyze(&BTreeMap::new(), &accel);
+        assert_eq!(report.verdict, Verdict::Warn, "{:?}", report.reasons);
+        let a = &report.accel[0];
+        for axis in [a.x, a.y, a.z] {
+            assert!(axis.mean.is_finite() && axis.peak_abs.is_finite());
+            assert!((axis.ac_rms - 6.0 / 2f64.sqrt()).abs() < 0.05, "{axis:?}");
+        }
+        let rms = report.max_accel_rms_ms2.unwrap();
+        assert!((rms - 6.0 / 2f64.sqrt()).abs() < 0.05, "{rms}");
+        // The spectrum still finds the line, with one window for all axes.
+        let fft = report.fft.unwrap();
+        assert_eq!(fft.window_size, 1024);
+        assert!((fft.dominant.unwrap().freq_hz - 60.0).abs() < 0.5);
+        let text = serde_json::to_string(&report.accel).unwrap();
+        assert!(!text.contains("null"), "{text}");
+    }
+
+    #[test]
+    fn axes_without_finite_samples_are_not_graded() {
+        let mut s = series(400.0, 2000, [(60.0, 1.0); 3]);
+        s.x.iter_mut().for_each(|v| *v = f32::NAN);
+        let mut accel = BTreeMap::new();
+        accel.insert(("IMU", 0u8), s);
+        let report = analyze(&BTreeMap::new(), &accel);
+        // Y and Z are graded, the dead X axis is not, and there is no
+        // spectrum without three usable axes.
+        assert_eq!(report.verdict, Verdict::Pass);
+        assert_eq!(report.accel[0].x.ac_rms, 0.0);
+        assert!(report.fft.is_none());
+
+        // VIBE records whose levels are all NaN carry no level to grade,
+        // but their clip counter still counts.
+        let mut acc = VibeAcc::default();
+        acc.add([f64::NAN; 3], Some(0.0));
+        acc.add([f64::NAN; 3], Some(250.0));
+        let mut vibe = BTreeMap::new();
+        vibe.insert(0u8, acc);
+        let report = analyze(&vibe, &BTreeMap::new());
+        assert_eq!(report.max_vibe_ms2, None);
+        assert_eq!(report.clip_count, 250);
+        assert_eq!(report.verdict, Verdict::Fail);
     }
 }

@@ -3,8 +3,8 @@
 A zero-copy Rust parser for ArduPilot DataFlash (.bin) logs. The binlog CLI
 summarizes flights, grades vibration (plus a Welch FFT spectrum), EKF, battery,
 and flight triage checks (compass/current correlation, error/failsafe/lane
-timeline, voltage dips, copter PWM saturation), and exports records to CSV or
-JSON Lines.
+timeline, voltage dips, copter PWM saturation), compares two flights
+(`binlog diff`), and exports records to CSV or JSON Lines.
 
 ## Install and run
 
@@ -12,6 +12,7 @@ JSON Lines.
     binlog summary flight.bin --json
     binlog health flight.bin --battery lipo --cells 3 --json
     binlog health flight_4s.bin --battery lipo --cells 4 --strict --json
+    binlog diff baseline.bin candidate.bin --json    # exit code 3 on a regression
     binlog export flight.bin --type BAT --format csv
     binlog export flight.bin --type IMU,VIBE --format jsonl --output imu_vibe.jsonl
 
@@ -28,7 +29,9 @@ Core `overall` remains the worst of `vibration`, `ekf`, and `battery`.
     cargo test --workspace
     cargo build --release
 
-GitHub Actions runs these four checks on Ubuntu (.github/workflows/ci.yml).
+GitHub Actions runs these four checks on Ubuntu (.github/workflows/ci.yml),
+and the tests again on Rust 1.85 (the minimum supported version) and on
+aarch64-unknown-linux-gnu.
 Numeric `vX.Y.Z` tags run .github/workflows/release.yml to test, build four
 target archives containing `binlog` and `LICENSE` (aarch64/x86_64 Linux musl,
 aarch64 macOS, x86_64 Windows), verify matching `binlog --version` output,
@@ -44,9 +47,11 @@ and hardware logs require separate validation.
   metadata (including `Reader::field_metadata`). format.rs describes message
   layouts, and record.rs decodes fields from borrowed bytes.
 - crates/binlog-cli/src/cli.rs parses commands and exit codes. summary.rs,
-  health/ (vibration.rs, ekf.rs, battery.rs, triage.rs), and export.rs
+  health/ (vibration.rs, ekf.rs, battery.rs, triage.rs), diff.rs, and export.rs
   implement the subcommands. fft.rs computes accelerometer spectra.
 - Each crate has integration tests in its tests/ directory.
+  crates/binlog-cli/tests/properties.rs holds the property tests (proptest)
+  for both crates; binlog-core itself has no dependencies of any kind.
 - README.md documents CLI options, thresholds, JSON schemas, the Rust library,
   the v0.1.0 SITL comparison, and development/release workflows.
 - benchmarks/sitl-timings.json stores the v0.1.0 SITL timing samples and log SHA-256.

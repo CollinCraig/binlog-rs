@@ -67,6 +67,9 @@ impl From<io::Error> for ExportError {
 pub struct ExportOutcome {
     /// Rows written per requested type, in the order of the request.
     pub rows: Vec<(String, u64)>,
+    /// CSV only: records that were left out because their message type had
+    /// been redefined with columns other than those of the header row.
+    pub layout_mismatch_rows: u64,
     /// Parse statistics of the whole log.
     pub stats: ParseStats,
 }
@@ -85,6 +88,13 @@ impl ExportOutcome {
 /// `a` arrays are written as 32 space separated integers; non-finite floats
 /// as `NaN`, `inf` or `-inf`. If the log defines the message type but holds
 /// no records of it, only the header is written.
+///
+/// A CSV file has one header row. If the log redefines the message type
+/// with a different format or column list (two logs joined into one file,
+/// or a damaged `FMT` record), the records of the other layout would not
+/// line up with the header, so they are left out and counted in
+/// [`ExportOutcome::layout_mismatch_rows`]. JSON Lines names every column
+/// in every row and keeps them all.
 ///
 /// JSON Lines: one object per record with a `"type"` key followed by the
 /// columns. Arrays are JSON arrays and non-finite floats are `null`.
@@ -106,9 +116,13 @@ pub fn export<W: Write>(
         return Err(ExportError::CsvNeedsOneType(types.len()));
     }
     let mut rows = vec![0u64; types.len()];
-    // Per layout serial: 0 = not looked at yet, 1 = skip, n + 2 = wanted type n.
+    // Per layout serial: 0 = not looked at yet, 1 = skip, n + 2 = wanted
+    // type n, MISMATCH = wanted, but not the layout of the CSV header.
+    const MISMATCH: u32 = u32::MAX;
     let mut wanted: Vec<u32> = Vec::new();
-    let mut header_done = false;
+    // Format string and column list the CSV header was written for.
+    let mut header: Option<(String, String)> = None;
+    let mut layout_mismatch_rows = 0u64;
     let mut reader = Reader::new(data);
     while let Some(record) = reader.next_record() {
         let slot = record.format().serial() as usize;
@@ -116,21 +130,32 @@ pub fn export<W: Write>(
             wanted.resize(slot + 1, 0);
         }
         if wanted[slot] == 0 {
-            let name = record.name();
-            wanted[slot] = types
-                .iter()
-                .position(|t| t == name)
-                .map_or(1, |index| index as u32 + 2);
+            let def = record.format();
+            let position = types.iter().position(|t| t == def.name());
+            wanted[slot] = match (position, &header) {
+                (None, _) => 1,
+                (Some(_), Some((format, columns)))
+                    if format != def.format() || columns != def.columns() =>
+                {
+                    MISMATCH
+                }
+                (Some(index), _) => index as u32 + 2,
+            };
         }
         if wanted[slot] < 2 {
+            continue;
+        }
+        if wanted[slot] == MISMATCH {
+            layout_mismatch_rows += 1;
             continue;
         }
         let index = (wanted[slot] - 2) as usize;
         match format {
             ExportFormat::Csv => {
-                if !header_done {
-                    write_csv_header(out, record.format())?;
-                    header_done = true;
+                if header.is_none() {
+                    let def = record.format();
+                    write_csv_header(out, def)?;
+                    header = Some((def.format().to_owned(), def.columns().to_owned()));
                 }
                 write_csv_row(out, &record)?;
             }
@@ -138,7 +163,7 @@ pub fn export<W: Write>(
         }
         rows[index] += 1;
     }
-    if format == ExportFormat::Csv && !header_done {
+    if format == ExportFormat::Csv && header.is_none() {
         if let Some(def) = reader.format_by_name(&types[0]) {
             write_csv_header(out, def)?;
         }
@@ -146,6 +171,7 @@ pub fn export<W: Write>(
     out.flush()?;
     Ok(ExportOutcome {
         rows: types.iter().cloned().zip(rows).collect(),
+        layout_mismatch_rows,
         stats: reader.stats(),
     })
 }
@@ -443,6 +469,51 @@ mod tests {
         let (text, outcome) = run(&["NOPE"], ExportFormat::Csv);
         assert_eq!(text, "");
         assert_eq!(outcome.rows, [("NOPE".to_owned(), 0)]);
+    }
+
+    #[test]
+    fn csv_leaves_out_records_of_a_redefined_layout() {
+        // Two logs joined into one file; the second firmware added a
+        // column. Its rows used to be written under the first header.
+        let mut log = LogBuilder::new();
+        log.add_format(10, "BAT", "QBf", "TimeUS,Inst,Volt")
+            .unwrap();
+        log.add_record(10, &[Val::UInt(1), Val::UInt(0), Val::Float(12.5)])
+            .unwrap();
+        log.add_format(10, "BAT", "QBff", "TimeUS,Inst,Curr,Volt")
+            .unwrap();
+        for t in [2, 3] {
+            let row = [
+                Val::UInt(t),
+                Val::UInt(0),
+                Val::Float(9.0),
+                Val::Float(12.0),
+            ];
+            log.add_record(10, &row).unwrap();
+        }
+        // The first layout again, under another type id: same table.
+        log.add_format(11, "BAT", "QBf", "TimeUS,Inst,Volt")
+            .unwrap();
+        log.add_record(11, &[Val::UInt(4), Val::UInt(0), Val::Float(11.5)])
+            .unwrap();
+        let bytes = log.finish();
+
+        let mut out = Vec::new();
+        let types = [String::from("BAT")];
+        let outcome = export(&bytes, &types, ExportFormat::Csv, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "TimeUS,Inst,Volt\n1,0,12.5\n4,0,11.5\n"
+        );
+        assert_eq!(outcome.rows, [(String::from("BAT"), 2)]);
+        assert_eq!(outcome.layout_mismatch_rows, 2);
+
+        // JSON Lines names its columns per row and keeps everything.
+        let mut out = Vec::new();
+        let outcome = export(&bytes, &types, ExportFormat::Jsonl, &mut out).unwrap();
+        assert_eq!(outcome.total_rows(), 4);
+        assert_eq!(outcome.layout_mismatch_rows, 0);
+        assert!(String::from_utf8(out).unwrap().contains("\"Curr\":9"));
     }
 
     #[test]

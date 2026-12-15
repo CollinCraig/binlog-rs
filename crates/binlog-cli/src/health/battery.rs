@@ -387,7 +387,8 @@ pub fn resistance_regression(volt: &[f64], curr: &[f64], mah: &[f64]) -> Option<
         sqv += dq * dv;
         svv += dv * dv;
     }
-    if sii <= 0.0 {
+    // No spread of current, or a NaN sum (a non-finite sample): no fit.
+    if sii.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return None;
     }
     let det = sii * sqq - siq * siq;
@@ -409,12 +410,39 @@ pub fn resistance_regression(volt: &[f64], curr: &[f64], mah: &[f64]) -> Option<
         })
         .sum();
     let r2 = if svv > 0.0 { 1.0 - ss_res / svv } else { 0.0 };
-    Some(Regression {
+    // Samples large enough to overflow the sums give a fit of NaN or
+    // infinity, which is no fit at all.
+    let finite = bi.is_finite() && bq.is_finite() && v0.is_finite() && r2.is_finite();
+    finite.then_some(Regression {
         resistance: -bi,
         v0,
         soc_slope: -bq,
         r2,
     })
+}
+
+/// Bridges gaps in a series: every non-finite sample takes the last finite
+/// value before it, and a gap at the start takes the first finite value.
+/// A series without any finite sample becomes all zero.
+///
+/// A sensor glitch must not read as a step to zero: for the current that
+/// would be a load step that never happened, for the charge counter a
+/// reset.
+fn fill_gaps(values: &[f64]) -> Vec<f64> {
+    let mut last = values
+        .iter()
+        .copied()
+        .find(|v| v.is_finite())
+        .unwrap_or(0.0);
+    values
+        .iter()
+        .map(|&v| {
+            if v.is_finite() {
+                last = v;
+            }
+            last
+        })
+        .collect()
 }
 
 /// Median of `-dV/dI` over load steps: pairs of samples `lag_s` apart whose
@@ -546,18 +574,12 @@ pub fn analyze(
         .filter(|c| c.is_finite())
         .fold(f64::NEG_INFINITY, f64::max);
     let has_current = finite_curr > n / 2 && peak_curr > 0.2;
-    let curr: Vec<f64> = curr_raw
-        .iter()
-        .map(|c| if c.is_finite() { *c } else { 0.0 })
-        .collect();
+    let curr = fill_gaps(&curr_raw);
 
     // Charge used: the logged counter if it is there, else integrated current.
     let finite_mah = mah_raw.iter().filter(|q| q.is_finite()).count();
     let mah: Vec<f64> = if finite_mah > n / 2 {
-        let clean: Vec<f64> = mah_raw
-            .iter()
-            .map(|q| if q.is_finite() { *q } else { 0.0 })
-            .collect();
+        let clean = fill_gaps(&mah_raw);
         let first = clean[0];
         clean.iter().map(|q| q - first).collect()
     } else {
@@ -834,6 +856,55 @@ mod tests {
             series.push(t, volt, curr, mah, r_ohm * 0.9);
         }
         series
+    }
+
+    #[test]
+    fn gaps_in_current_and_charge_are_bridged() {
+        assert_eq!(
+            fill_gaps(&[f64::NAN, 2.0, f64::INFINITY, 3.0, f64::NAN]),
+            [2.0, 2.0, 2.0, 3.0, 3.0]
+        );
+        assert_eq!(fill_gaps(&[f64::NAN, f64::NAN]), [0.0, 0.0]);
+        assert!(fill_gaps(&[]).is_empty());
+
+        let clean = flight(4, 4.1, 0.040, 0.0002, 0.0);
+        let base = analyze(&clean, &lipo(), None, "BAT", 0);
+        let mut gappy = clean.clone();
+        let n = gappy.len();
+        for i in (500..n).step_by(97) {
+            gappy.curr[i] = f64::NAN;
+            gappy.mah[i] = f64::NAN;
+        }
+        // The last sample used to decide the charge used: NaN read as a
+        // counter of zero, so the flight seemed to have used nothing.
+        gappy.curr[n - 1] = f64::INFINITY;
+        gappy.mah[n - 1] = f64::NAN;
+        let report = analyze(&gappy, &lipo(), None, "BAT", 0);
+        let used = report.consumed_mah.unwrap();
+        let expected = base.consumed_mah.unwrap();
+        assert!(expected > 1000.0, "{expected}");
+        assert!((used - expected).abs() < 0.01 * expected, "{used}");
+        let ir = report.ir.unwrap().estimated_mohm.unwrap();
+        let expected = base.ir.unwrap().estimated_mohm.unwrap();
+        assert!((ir - expected).abs() < 0.05 * expected, "{ir} {expected}");
+        assert_eq!(report.verdict, base.verdict);
+    }
+
+    #[test]
+    fn regression_rejects_fits_that_are_not_finite() {
+        // Squares of 1e200 overflow: R2 used to come out as NaN, which
+        // serialises as null in a field documented as a number.
+        let volt = [1e200, -1e200, 1e200, 0.0];
+        let curr = [1.0, 2.0, 3.0, 4.0];
+        let mah = [0.0; 4];
+        assert_eq!(resistance_regression(&volt, &curr, &mah), None);
+        let volt = [16.0, f64::NAN, 15.0, 14.5];
+        assert_eq!(resistance_regression(&volt, &curr, &mah), None);
+        let curr = [1.0, f64::NAN, 3.0, 4.0];
+        assert_eq!(
+            resistance_regression(&[16.0, 15.5, 15.0, 14.5], &curr, &mah),
+            None
+        );
     }
 
     fn lipo() -> BatteryProfile {

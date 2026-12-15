@@ -2,6 +2,7 @@
 //!
 //! * [`summary`]: what is in a log (counts, duration, modes, errors, events).
 //! * [`health`]: vibration, estimator and battery checks with verdicts.
+//! * [`diff`]: the health of two flights side by side, with regressions.
 //! * [`export`]: streaming CSV and JSON Lines export.
 //! * [`fft`]: the radix-2 FFT and Welch estimator behind the vibration
 //!   spectrum.
@@ -15,6 +16,7 @@
 
 pub mod cli;
 pub mod common;
+pub mod diff;
 pub mod export;
 pub mod fft;
 pub mod health;

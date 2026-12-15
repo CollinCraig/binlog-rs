@@ -3,6 +3,7 @@ name = "binlog-cli"
 description = "Flight-health and export CLI for ArduPilot DataFlash (.bin) logs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -22,6 +23,12 @@ path = "src/main.rs"
 binlog-core = { path = "../binlog-core", version = "0.2.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+# Property tests for both crates live here, so that binlog-core keeps an
+# empty dependency list, dev-dependencies included. Pinned: 1.6.0 builds
+# on the workspace's minimum Rust version.
+proptest = { version = "=1.6.0", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

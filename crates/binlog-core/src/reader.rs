@@ -319,9 +319,8 @@ impl<'a> Reader<'a> {
                 let record = Record::new(payload, format, 0);
                 let id = record.get("Id").and_then(|v| v.as_i64());
                 let label = record.get("Label").and_then(|v| v.as_str());
-                if let (Some(id), Some(label)) = (id, label) {
-                    // The id is a character stored in a signed byte.
-                    self.units.insert(id as u8, label.to_owned());
+                if let (Some(id), Some(label)) = (id.and_then(id_char), label) {
+                    self.units.insert(id, label.to_owned());
                 }
             }
             Meta::Mult => {
@@ -331,8 +330,8 @@ impl<'a> Reader<'a> {
                 let record = Record::new(payload, format, 0);
                 let id = record.get("Id").and_then(|v| v.as_i64());
                 let mult = record.get("Mult").and_then(|v| v.as_f64());
-                if let (Some(id), Some(mult)) = (id, mult) {
-                    self.mults.insert(id as u8, mult);
+                if let (Some(id), Some(mult)) = (id.and_then(id_char), mult) {
+                    self.mults.insert(id, mult);
                 }
             }
         }
@@ -375,10 +374,57 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The character of a `UNIT` or `MULT` id.
+///
+/// The id is a character stored in a signed byte, so -128..=255 covers both
+/// ways of reading it. A value outside that range comes from a damaged or
+/// foreign layout; wrapping it into a byte would file the entry under the
+/// id of an unrelated unit.
+fn id_char(id: i64) -> Option<u8> {
+    match id {
+        0..=255 => u8::try_from(id).ok(),
+        -128..=-1 => i8::try_from(id).ok().map(|b| b as u8),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::synth::{LogBuilder, Val};
+
+    #[test]
+    fn unit_and_mult_ids_out_of_range_are_ignored() {
+        assert_eq!(id_char(i64::from(b'm')), Some(b'm'));
+        assert_eq!(id_char(-1), Some(0xff));
+        assert_eq!(id_char(-128), Some(0x80));
+        assert_eq!(id_char(255), Some(0xff));
+        assert_eq!(id_char(256), None);
+        assert_eq!(id_char(-129), None);
+
+        // A layout that stores the id in 16 bits: 0x016d used to wrap to
+        // 0x6d and overwrite the label of unit 'm'.
+        let mut log = LogBuilder::new();
+        log.add_format(20, "UNIT", "QhN", "TimeUS,Id,Label")
+            .unwrap();
+        log.add_format(21, "MULT", "Qhd", "TimeUS,Id,Mult").unwrap();
+        let id = |v: i64| Val::Int(v);
+        log.add_record(20, &[Val::UInt(0), id(109), Val::Str("m")])
+            .unwrap();
+        log.add_record(20, &[Val::UInt(0), id(0x016d), Val::Str("bogus")])
+            .unwrap();
+        log.add_record(21, &[Val::UInt(0), id(66), Val::Float(1e-2)])
+            .unwrap();
+        log.add_record(21, &[Val::UInt(0), id(0x0142), Val::Float(7.0)])
+            .unwrap();
+        let bytes = log.finish();
+        let mut reader = Reader::new(&bytes);
+        while reader.next_record().is_some() {}
+        assert_eq!(reader.unit_label('m'), Some("m"));
+        assert_eq!(reader.units().count(), 1);
+        assert_eq!(reader.multiplier('B'), Some(1e-2));
+        assert_eq!(reader.multipliers().count(), 1);
+    }
 
     #[test]
     fn empty_input() {

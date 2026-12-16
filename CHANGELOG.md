@@ -43,6 +43,9 @@ section of a version as the notes of its GitHub Release.
 
 ### Changed
 
+- The README is now a short landing page. The command, health threshold,
+  JSON, architecture, format specifier, verification and benchmark reference
+  moved to `docs/REFERENCE.md`.
 - The command line crate is now named `binlog-rs` (it was `binlog-cli`).
   The binary is still `binlog` and the library is still `binlog_cli`.
   Install it with

@@ -53,8 +53,10 @@ and hardware logs require separate validation.
 - Each crate has integration tests in its tests/ directory.
   crates/binlog-cli/tests/properties.rs holds the property tests (proptest)
   for both crates; binlog-core itself has no dependencies of any kind.
-- README.md documents CLI options, thresholds, JSON schemas, the Rust library,
-  the v0.1.0 SITL comparison, and development/release workflows.
+- README.md is the landing page: install, quickstart, commands, exit codes
+  and benchmark highlights. docs/REFERENCE.md documents CLI options,
+  thresholds, JSON schemas, the Rust library, the v0.1.0 SITL comparison, and
+  development/release workflows.
 - examples/logs/ holds two ArduCopter SITL logs to try every command on.
 - benchmarks/compare_pymavlink.py times binlog against pymavlink 2.4.50 on a
   100 MB log built from examples/logs/sitl_hover.bin; the results are in

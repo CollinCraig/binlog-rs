@@ -7,9 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-keywords.workspace = true
-categories.workspace = true
+documentation = "https://docs.rs/binlog-core"
 readme = "../../README.md"
+keywords = ["ardupilot", "dataflash", "parser", "drone", "uav"]
+categories = ["parser-implementations", "aerospace::unmanned-aerial-vehicles"]
+# Only what the crate needs to build and test. The README is added by Cargo
+# from the workspace root.
+include = ["/src/", "/tests/", "/examples/", "/Cargo.toml", "/LICENSE"]
 
 [lib]
 name = "binlog_core"

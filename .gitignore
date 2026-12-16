@@ -2,6 +2,8 @@
 **/*.rs.bk
 *.bin
 *.BIN
+# The sample logs are tracked on purpose.
+!/examples/logs/*.bin
 *.tlog
 *.tlog.raw
 *.csv

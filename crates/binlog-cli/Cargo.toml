@@ -1,15 +1,23 @@
 [package]
-name = "binlog-cli"
-description = "Flight-health and export CLI for ArduPilot DataFlash (.bin) logs"
+# The command line tool is published as `binlog-rs`, the name of the
+# repository; the crate directory, the library (`binlog_cli`) and the
+# binary (`binlog`) keep their names.
+name = "binlog-rs"
+description = "Flight health, triage, diff and CSV/JSON Lines export for ArduPilot DataFlash (.bin) logs: the binlog command"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-keywords.workspace = true
-categories.workspace = true
+documentation = "https://docs.rs/binlog-rs"
 readme = "../../README.md"
+keywords = ["ardupilot", "dataflash", "drone", "flight-log", "fft"]
+categories = ["command-line-utilities", "aerospace::unmanned-aerial-vehicles", "parser-implementations"]
+# Only what the crate needs to build and test. The README is added by Cargo
+# from the workspace root; sample logs, images, benchmarks and CI files stay
+# in the repository.
+include = ["/src/", "/tests/", "/Cargo.toml", "/LICENSE"]
 
 [lib]
 name = "binlog_cli"

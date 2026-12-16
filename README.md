@@ -1,29 +1,92 @@
 # binlog-rs
 
 [![CI](https://github.com/CollinCraig/binlog-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/binlog-rs/actions/workflows/ci.yml)
+[![MSRV 1.85](https://img.shields.io/badge/MSRV-1.85-blue)](https://github.com/CollinCraig/binlog-rs/blob/main/Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/CollinCraig/binlog-rs/blob/main/LICENSE)
 
-A zero-copy Rust parser for ArduPilot DataFlash (`.bin`) logs and a standalone
-CLI (`binlog`) for headless post-flight triage on a companion computer or in
-CI. It summarizes logs, grades core health and triage checks, and exports
-selected message types to CSV or JSON Lines without a Python or GUI runtime.
+`binlog` grades an ArduPilot DataFlash (`.bin`) log for vibration, EKF,
+battery and flight triage in one pass, compares two flights, and exports
+message types to CSV or JSON Lines, with exit codes made for CI. It is a
+single binary with no Python or GUI runtime, built on `binlog-core`, a
+zero-copy Rust parser with no dependencies and no unsafe code.
 
-**Current status and limits:** Automated tests use synthetic logs only. This
-project has not been tested on logs from real aircraft or measured on ARM yet,
-and no prebuilt binaries are published yet (install from source with Rust).
+![binlog health and binlog diff on the bundled SITL logs, and binlog-rs against pymavlink on a 100 MB log](https://raw.githubusercontent.com/CollinCraig/binlog-rs/main/docs/assets/binlog-preview.png)
+
+On a 100.5 MB DataFlash log (2,172,429 records), median of 5 runs after one
+warm-up:
+
+| Task | binlog-rs | pymavlink 2.4.50 | Speedup |
+|---|---|---|---|
+| Decode every record, in process (`binlog-core` preloaded buffer vs `DFReader` open + index + `recv_msg`) | `binlog-core`: 125.4 ms, 801.6 MB/s | `DFReader` `recv_msg` loop: 14,775.9 ms, 6.8 MB/s | 118x |
+| Export `IMU` to CSV (660,986 rows), process to process | `binlog export`: 461.1 ms, 218.1 MB/s | `mavlogdump.py`: 25,023.4 ms, 4.0 MB/s | 54.3x |
+
+Machine: AMD Ryzen 9 5900X (12 cores), Windows 11 (10.0.26300), rustc
+1.100.1, Python 3.12.13. Both parsers count the same records for every
+message type. The log is the bundled SITL hover repeated to 100 MB. Commands,
+the full table and peak memory are under [Benchmarks](#benchmarks).
+
+**Status and limits:** Tests use synthetic logs and the two ArduCopter SITL
+logs in `examples/logs/`. The project has not been tested on logs from real
+aircraft yet. CI builds and tests on `aarch64-unknown-linux-gnu`, but
+performance has not been measured on ARM. Triage flags anomalies; it does not
+prove cause or flight safety.
 
 * **Zero-copy parser:** `binlog-core` walks `&[u8]` without per-record heap
   allocation, borrowing payloads from the input slice and layouts from the
   reader.
 * **Safe and self-contained:** `#![forbid(unsafe_code)]` is set across the
-  workspace. `binlog-core` has zero external dependencies; `binlog-cli` depends
-  on `binlog-core` plus `serde` and `serde_json` as its only direct external
-  dependencies.
+  workspace. `binlog-core` has zero external dependencies; the CLI crate
+  (`binlog-rs`) depends on `binlog-core` plus `serde` and `serde_json` as its
+  only direct external dependencies.
 * **Crash tolerant:** Truncated tails, mid-file garbage, unknown message types,
   and malformed `FMT` records are handled by resynchronizing rather than
   panicking (covered by recovery and randomized-input tests), with exact byte
   accounting in `ParseStats`.
 
-License: MIT.
+## Quickstart
+
+**Prebuilt binaries.** Each [GitHub Release](https://github.com/CollinCraig/binlog-rs/releases)
+has archives for Linux x86_64 and aarch64 (static musl builds), macOS on
+Apple silicon and Windows x86_64, with a `SHA256SUMS.txt`. The current
+release, v0.2.0, predates `binlog diff`; install from Git to get it.
+
+```sh
+curl -LO https://github.com/CollinCraig/binlog-rs/releases/latest/download/binlog-x86_64-unknown-linux-musl.tar.gz
+curl -LO https://github.com/CollinCraig/binlog-rs/releases/latest/download/SHA256SUMS.txt
+sha256sum --check --ignore-missing SHA256SUMS.txt
+tar xzf binlog-x86_64-unknown-linux-musl.tar.gz
+./binlog --version
+```
+
+**From Git** (Rust 1.85 or newer):
+
+```sh
+cargo install --git https://github.com/CollinCraig/binlog-rs --bin binlog
+```
+
+**From crates.io:** the CLI crate is `binlog-rs` and the parser is
+`binlog-core`. Neither is published yet; once they are, the commands are
+`cargo install binlog-rs` and `cargo add binlog-core`.
+
+**Try it on the bundled logs.** `examples/logs/` holds two ArduCopter SITL
+flights: `sitl_hover.bin` (V4.8.0-dev, a GUIDED hover and landing) and
+`sitl_hover_gps_dropout.bin` (V4.7.2, the same kind of hover with the
+simulated GPS switched off from 52.1 s to 60.0 s, which trips an EKF
+failsafe):
+
+```sh
+git clone https://github.com/CollinCraig/binlog-rs
+cd binlog-rs
+binlog summary examples/logs/sitl_hover.bin
+binlog health examples/logs/sitl_hover.bin
+binlog diff examples/logs/sitl_hover.bin examples/logs/sitl_hover_gps_dropout.bin
+binlog export examples/logs/sitl_hover.bin --type BAT --format csv --output bat.csv
+```
+
+`binlog diff` exits `3` here: the EKF verdict goes from `pass` to `warn`,
+with two lane switches and three new errors (`EKFCHECK`, `FAILSAFE_EKFINAV`,
+`EKF_PRIMARY`). The two logs come from different firmware versions, so the
+parameter list differs as well; `diff` notes the firmware change.
 
 ## Why this exists (and prior art)
 
@@ -39,7 +102,8 @@ License: MIT.
 
 ## Contents
 
-* [Quickstart and build](#build)
+* [Quickstart](#quickstart)
+* [Build from source](#build)
 * [Command line](#command-line)
 * [Health checks](#health-checks)
 * [JSON output](#json-output)
@@ -53,16 +117,7 @@ License: MIT.
 
 <a id="build"></a>
 
-## Quickstart and build
-
-Install the CLI directly from Git (requires a Rust toolchain; edition 2021,
-tested on Rust 1.100.1, no MSRV pinned):
-
-```sh
-cargo install --git https://github.com/CollinCraig/binlog-rs binlog-cli
-```
-
-Or build from a local checkout:
+## Build from source
 
 ```sh
 cargo build --release
@@ -70,12 +125,12 @@ cargo build --release
 cargo test --workspace
 ```
 
-For the tag-triggered binary release workflow, see
-[Development and releases](#development).
+The minimum supported Rust version is 1.85. CI builds and tests on stable and
+on 1.85, for x86_64 and for `aarch64-unknown-linux-gnu` (the Raspberry Pi 5
+target, on an arm64 runner).
 
-Basic workflow on your own DataFlash logs (no `.bin` fixtures are bundled;
-examples assume an installed `binlog` on `PATH`, or run `./target/release/binlog`
-from a local build):
+Basic workflow on your own DataFlash logs (examples assume an installed
+`binlog` on `PATH`, or run `./target/release/binlog` from a local build):
 
 ```sh
 binlog summary flight.bin
@@ -97,16 +152,12 @@ Combined:  WARN
   ! voltage_dips: 10.00% dip_time_us=100000
 ```
 
-The minimum supported Rust version is 1.85. CI builds and tests on stable and
-on 1.85, for x86_64 and for `aarch64-unknown-linux-gnu` (the Raspberry Pi 5
-target, on an arm64 runner).
-
 The workspace has two crates:
 
-| Crate | Kind | Dependencies | Purpose |
-|---|---|---|---|
-| `crates/binlog-core` | library `binlog_core` | none | DataFlash framing, schema, zero-copy records, recovery |
-| `crates/binlog-cli` | binary `binlog`, library `binlog_cli` | `serde`, `serde_json` | `summary`, `health`, `diff`, `export` |
+| Crate | Directory | Kind | Dependencies | Purpose |
+|---|---|---|---|---|
+| `binlog-core` | `crates/binlog-core` | library `binlog_core` | none | DataFlash framing, schema, zero-copy records, recovery |
+| `binlog-rs` | `crates/binlog-cli` | binary `binlog`, library `binlog_cli` | `binlog-core`, `serde`, `serde_json` | `summary`, `health`, `diff`, `export` |
 
 ## Command line
 
@@ -1030,7 +1081,9 @@ Notes:
 
 ### Automated test suite
 
-`cargo test --workspace` runs unit, integration, and doc tests on synthetic
+`cargo test --workspace` runs unit, integration, and doc tests. Four of them
+(`crates/binlog-cli/tests/sample_logs.rs`) run `summary`, `health`, `diff`
+and `export` on the two SITL logs in `examples/logs/`. The rest use synthetic
 logs covering:
 
 * all 21 format characters, `FMTU`/`UNIT`/`MULT` metadata, zero-copy buffer
@@ -1103,7 +1156,77 @@ reproduced from the repository alone; reproducible checks here are limited to
 
 ## Benchmarks
 
-Recorded with **v0.1.0** on the excluded 15.18 MB ArduCopter SITL log
+`benchmarks/compare_pymavlink.py` builds the release binaries, writes the
+benchmark log, checks that `binlog` and `pymavlink` agree on the record count
+of every message type, and times both. Everything in the table comes from that
+run; the raw samples are in
+[benchmarks/pymavlink-100mb.json](benchmarks/pymavlink-100mb.json).
+
+```sh
+python -m venv .venv
+.venv/bin/python -m pip install pymavlink==2.4.50   # .venv\Scripts\python.exe on Windows
+.venv/bin/python benchmarks/compare_pymavlink.py --out bench.json
+```
+
+Results on AMD Ryzen 9 5900X (12 cores), Windows 11 (10.0.26300), rustc 1.100.1, Python 3.12.13, pymavlink 2.4.50
+(release profile: `opt-level = 3`, fat LTO, one codegen unit), with ordinary
+desktop background load. Log: 100,535,537 bytes, 2,172,429
+records, SHA-256 `588adc899ccc06c789ce76827d29bc43c04b83bcf9dcbe3aa6e35ff38f832716`.
+
+| Task | Tool | Median | Min | Max | MB/s | Records/s | Peak memory |
+|---|---|---|---|---|---|---|---|
+| Decode every field from preloaded buffer (in process) | `binlog-core` | 125.4 ms | 117.7 ms | 134.4 ms | 801.6 | 17,321,481 | 102 MiB |
+| Open, index and iterate every record (in process) | `pymavlink recv_msg loop` | 14,775.9 ms | 14,274.8 ms | 15,046.4 ms | 6.8 | 147,025 | 776 MiB |
+| Export IMU to CSV (in process) | `pymavlink recv_match + csv.writer` | 18,976.5 ms | 18,749.5 ms | 19,535.0 ms | 5.3 | 114,480 | 775 MiB |
+| Export IMU to CSV (process) | `binlog export --type IMU --format csv` | 461.1 ms | 456.8 ms | 489.2 ms | 218.1 | 4,711,891 | 102 MiB |
+| Export IMU to CSV (process) | `mavlogdump --types IMU --format csv` | 25,023.4 ms | 23,213.6 ms | 25,317.5 ms | 4.0 | 86,816 | 244 MiB |
+| Summary (process) | `binlog summary --json` | 69.7 ms | 67.1 ms | 71.4 ms | 1,443.1 | 31,184,116 | 102 MiB |
+| Health report (process) | `binlog health --json` | 194.9 ms | 182.2 ms | 199.8 ms | 515.9 | 11,148,488 | 159 MiB |
+| Start-up only (process) | `binlog --version` | 16.2 ms | 14.3 ms | 20.2 ms | n/a | n/a | n/a |
+| Start-up only (process) | `python -c 'from pymavlink import DFReader'` | 162.2 ms | 153.2 ms | 178.0 ms | n/a | n/a | n/a |
+
+Speedup (ratio of medians):
+
+| Task | Against | Speedup |
+|---|---|---|
+| Decode every record (in process, preloaded buffer vs `DFReader` open + index + `recv_msg`) | `pymavlink` `recv_msg` loop | 118x |
+| Export `IMU` to CSV | `pymavlink` `recv_match` and `csv.writer` in process, against the `binlog` process | 41.2x |
+| Export `IMU` to CSV | `mavlogdump.py`, process to process | 54.3x |
+
+Method:
+
+* The log is `examples/logs/sitl_hover.bin` repeated until it passes 100 MB
+  (167 copies). The first copy is the original file; later copies repeat
+  its data records with `TimeUS` moved forward, so the result is one valid
+  log. `FMT`, `FMTU`, `UNIT`, `MULT`, `PARM` and `MSG` records appear once.
+  The file is the same bytes on every machine.
+* One unmeasured warm-up run, then 5 measured runs per row, file in
+  the page cache, wall-clock time from `time.perf_counter`. MB is 10^6 bytes;
+  MB/s and records/s divide the whole log by the median time, also for the
+  filtered exports.
+* "In process" rows exclude process start-up. The `binlog-core` row is the
+  `throughput` example with `--all-fields`, which decodes every field of
+  every record from a preloaded `&[u8]` buffer (27,189,949 values per pass).
+  Each `pymavlink` run opens, memory-maps and indexes a fresh
+  `DFReader_binary` inside the timed loop, and `DFReader` defers some field
+  conversions until accessed. For an apples-to-apples full-file comparison
+  that includes process start-up and reading from disk on both sides, see the
+  process-to-process `IMU` CSV export row (`54.3x`).
+* "Process" rows time the whole command: start-up, reading the file, parsing
+  and writing output (to the null device for `summary` and `health`, to a CSV
+  file for the exports). `binlog summary` frames every record but decodes only
+  the fields it reports.
+* `binlog export` and `mavlogdump.py` write the same 660,986 `IMU` rows
+  with different number formatting (`mavlogdump.py` adds a `timestamp`
+  column).
+* Peak memory is the peak working set on Windows (`ru_maxrss` on Linux and
+  macOS). `binlog` reads the whole file into memory, so its peak includes the
+  100 MB log.
+* The Rust peer `Poholos/dflog` was not benchmarked.
+
+### Earlier v0.1.0 timings (15 MB SITL log, WSL 2)
+
+Recorded with v0.1.0 on the excluded 15.18 MB ArduCopter SITL log
 (339,980 records, 72 message types). Raw samples and the input SHA-256 are in
 [benchmarks/sitl-timings.json](benchmarks/sitl-timings.json). `binlog health`
 has not been re-timed after v0.2.0 added the `triage` pass, and Rust peer
@@ -1165,17 +1288,28 @@ Generated API documentation follows `#![warn(missing_docs)]` in both crates:
 cargo doc --workspace --no-deps
 ```
 
-Release binary builds (`.github/workflows/release.yml`) run only on numeric
-`vX.Y.Z` tags (`v[0-9]+.[0-9]+.[0-9]+`). Each runner runs
-`cargo test --locked --workspace --target <target>` and
-`cargo build --locked --release --bin binlog --target <target>` for one of four
-targets (`aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl`,
-`aarch64-apple-darwin`, `x86_64-pc-windows-msvc`), verifies that
-`binlog --version` matches the tag, and archives the binary with `LICENSE`. The
-`draft` job writes `SHA256SUMS.txt` over those four archives and creates a
-draft GitHub Release (`--verify-tag --draft`); publishing the release is a
-separate step. Linux musl, macOS arm64, and hosted GitHub Actions
-draft-creation steps have not yet run on GitHub's runners.
+The release workflow (`.github/workflows/release.yml`) runs on numeric
+`vX.Y.Z` tags (`v[0-9]+.[0-9]+.[0-9]+`) and by hand (`workflow_dispatch`):
+
+1. `check`: `cargo fmt`, Clippy with `-D warnings`, `cargo test`, the tag
+   against the crate versions, the crate `LICENSE` copies against the root
+   one, and `cargo package --workspace --locked`.
+2. `build`: tests and builds `binlog` for `aarch64-unknown-linux-musl`,
+   `x86_64-unknown-linux-musl`, `aarch64-apple-darwin` and
+   `x86_64-pc-windows-msvc` (static C runtime), checks `binlog --version`,
+   runs `binlog summary` on the bundled log, and archives the binary with
+   `LICENSE` and `README.md`. A manual run stops here and keeps the archives
+   as workflow artifacts.
+3. `github-release` (tags only): refuses to run if the tag already has a
+   release, writes `SHA256SUMS.txt` over the four archives, and creates a
+   draft GitHub Release with that version's section of `CHANGELOG.md` as the
+   notes. Publishing the draft is a separate, manual step.
+4. `publish-crates` (tags only, after the three jobs above): off until the
+   repository variable `CRATES_PUBLISH` is `true`. It publishes `binlog-core`
+   first and then `binlog-rs`, which depends on it, using the
+   `CARGO_REGISTRY_TOKEN` secret in the `crates-io` environment.
+
+Every action in the workflow is pinned to a full commit SHA.
 
 ## License
 

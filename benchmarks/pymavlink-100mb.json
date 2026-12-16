@@ -1,0 +1,179 @@
+{
+  "log": {
+    "file": "bench_100mb.bin",
+    "bytes": 100535537,
+    "tiles": 167,
+    "sha256": "588adc899ccc06c789ce76827d29bc43c04b83bcf9dcbe3aa6e35ff38f832716",
+    "base_sha256": "5e68d9ce91833d29ecf2547a4fe14209de94e3605684c1412a2e34c0ea03328f"
+  },
+  "records": 2172429,
+  "imu_rows": 660986,
+  "fields_per_pass_binlog": 27189949,
+  "record_counts_match": true,
+  "pymavlink_imu_rows": 660986,
+  "environment": {
+    "cpu": "AMD Ryzen 9 5900X 12-Core Processor",
+    "os": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "binlog": "binlog 0.2.0",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "python": "3.12.13",
+    "pymavlink": "2.4.50",
+    "runs": 5
+  },
+  "rows": [
+    {
+      "task": "Decode every field from preloaded buffer (in process)",
+      "tool": "binlog-core",
+      "samples_seconds": [
+        0.1176511,
+        0.1212201,
+        0.1254182,
+        0.1284737,
+        0.1344416
+      ],
+      "median_s": 0.1254182,
+      "min_s": 0.1176511,
+      "max_s": 0.1344416,
+      "mb_per_s": 801.6024548271304,
+      "records_per_s": 17321481.25232223,
+      "peak_memory_bytes": 106622976
+    },
+    {
+      "task": "Open, index and iterate every record (in process)",
+      "tool": "pymavlink recv_msg loop",
+      "samples_seconds": [
+        14.27481249999255,
+        14.46973009998328,
+        14.836093799996888,
+        15.04639549998683,
+        14.775881300010951
+      ],
+      "median_s": 14.775881300010951,
+      "min_s": 14.27481249999255,
+      "max_s": 15.04639549998683,
+      "mb_per_s": 6.804029821214487,
+      "records_per_s": 147025.34189946356,
+      "peak_memory_bytes": 813596672
+    },
+    {
+      "task": "Export IMU to CSV (in process)",
+      "tool": "pymavlink recv_match + csv.writer",
+      "samples_seconds": [
+        18.749456899997313,
+        19.302751100010937,
+        18.976487999985693,
+        18.81784040000639,
+        19.53495489998022
+      ],
+      "median_s": 18.976487999985693,
+      "min_s": 18.749456899997313,
+      "max_s": 19.53495489998022,
+      "mb_per_s": 5.297900064547023,
+      "records_per_s": 114480.03445113964,
+      "peak_memory_bytes": 812589056
+    },
+    {
+      "task": "Export IMU to CSV (process)",
+      "tool": "binlog export --type IMU --format csv",
+      "samples_seconds": [
+        0.48922690001199953,
+        0.4610525000025518,
+        0.45968400000128895,
+        0.4681096999847796,
+        0.45680490002268925
+      ],
+      "median_s": 0.4610525000025518,
+      "min_s": 0.45680490002268925,
+      "max_s": 0.48922690001199953,
+      "mb_per_s": 218.0565922523868,
+      "records_per_s": 4711890.728253238,
+      "peak_memory_bytes": 107167744
+    },
+    {
+      "task": "Export IMU to CSV (process)",
+      "tool": "mavlogdump --types IMU --format csv",
+      "samples_seconds": [
+        23.85215750001953,
+        25.023368399997707,
+        25.31749360001413,
+        25.2116344999813,
+        23.213641100010136
+      ],
+      "median_s": 25.023368399997707,
+      "min_s": 23.213641100010136,
+      "max_s": 25.31749360001413,
+      "mb_per_s": 4.017666022932756,
+      "records_per_s": 86816.00995013122,
+      "peak_memory_bytes": 255705088
+    },
+    {
+      "task": "Summary (process)",
+      "tool": "binlog summary --json",
+      "samples_seconds": [
+        0.06893470001523383,
+        0.07137760001933202,
+        0.06966459998511709,
+        0.06713280000258237,
+        0.07123160001356155
+      ],
+      "median_s": 0.06966459998511709,
+      "min_s": 0.06713280000258237,
+      "max_s": 0.07137760001933202,
+      "mb_per_s": 1443.1366435962896,
+      "records_per_s": 31184116.473274954,
+      "peak_memory_bytes": 107339776
+    },
+    {
+      "task": "Health report (process)",
+      "tool": "binlog health --json",
+      "samples_seconds": [
+        0.1997599999886006,
+        0.19871940001030453,
+        0.19486309998319484,
+        0.19172790000448003,
+        0.1821769999805838
+      ],
+      "median_s": 0.19486309998319484,
+      "min_s": 0.1821769999805838,
+      "max_s": 0.1997599999886006,
+      "mb_per_s": 515.9290651163318,
+      "records_per_s": 11148488.349961342,
+      "peak_memory_bytes": 166649856
+    },
+    {
+      "task": "Start-up only (process)",
+      "tool": "binlog --version",
+      "samples_seconds": [
+        0.020153699995717034,
+        0.016174299991689622,
+        0.017802400019718334,
+        0.015677300019888207,
+        0.014305999997304752
+      ],
+      "median_s": 0.016174299991689622,
+      "min_s": 0.014305999997304752,
+      "max_s": 0.020153699995717034,
+      "mb_per_s": null,
+      "records_per_s": null,
+      "peak_memory_bytes": null
+    },
+    {
+      "task": "Start-up only (process)",
+      "tool": "python -c 'from pymavlink import DFReader'",
+      "samples_seconds": [
+        0.15868239998235367,
+        0.15317949999007396,
+        0.1622104000125546,
+        0.17781969998031855,
+        0.17799399999785237
+      ],
+      "median_s": 0.1622104000125546,
+      "min_s": 0.15317949999007396,
+      "max_s": 0.17799399999785237,
+      "mb_per_s": null,
+      "records_per_s": null,
+      "peak_memory_bytes": null
+    }
+  ]
+}

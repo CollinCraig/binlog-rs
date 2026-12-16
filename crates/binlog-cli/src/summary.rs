@@ -7,7 +7,8 @@ use binlog_core::{FormatDef, Reader, Value};
 use serde::Serialize;
 
 use crate::common::{
-    round_to, FileInfo, ParseInfo, TimeField, TimeRange, ToolInfo, SCHEMA_VERSION,
+    round_to, sanitize_text, FileInfo, ParseInfo, TimeField, TimeRange, ToolInfo,
+    MAX_LISTED_EVENTS, SCHEMA_VERSION,
 };
 use crate::names::{error_code_name, error_subsystem_name, event_name, mode_reason_name, Vehicle};
 
@@ -43,8 +44,41 @@ pub struct SummaryReport {
     pub errors: Vec<ErrorEvent>,
     /// `EV` records in log order.
     pub events: Vec<Event>,
+    /// `MODE`, `ERR` and `EV` records left out of the three lists above
+    /// because a list already held [`MAX_LISTED_EVENTS`] entries. Only in
+    /// the JSON when something was left out, which no real flight log
+    /// does.
+    #[serde(skip_serializing_if = "UnlistedCounts::is_empty")]
+    pub unlisted: UnlistedCounts,
     /// `PARM` statistics.
     pub parameters: ParameterInfo,
+}
+
+/// Records counted but not listed, per list of a [`SummaryReport`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct UnlistedCounts {
+    /// `MODE` records past the limit.
+    pub mode_transitions: u64,
+    /// `ERR` records past the limit.
+    pub errors: u64,
+    /// `EV` records past the limit.
+    pub events: u64,
+}
+
+impl UnlistedCounts {
+    /// True if every record was listed.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Appends to a report list, or counts the item once the list is full.
+fn keep<T>(list: &mut Vec<T>, unlisted: &mut u64, item: T) {
+    if list.len() < MAX_LISTED_EVENTS {
+        list.push(item);
+    } else {
+        *unlisted += 1;
+    }
 }
 
 /// Record count of one message name.
@@ -214,6 +248,7 @@ pub fn scan(data: &[u8], path: &str) -> Scan {
     let mut modes: Vec<(Option<u64>, u64, Option<u64>)> = Vec::new();
     let mut errors: Vec<(Option<u64>, u64, u64)> = Vec::new();
     let mut events: Vec<(Option<u64>, u64)> = Vec::new();
+    let mut unlisted = UnlistedCounts::default();
     let mut parm_total = 0u64;
     let mut parms: HashMap<&[u8], f64> = HashMap::new();
     let mut firmware: Option<String> = None;
@@ -242,17 +277,22 @@ pub fn scan(data: &[u8], path: &str) -> Scan {
             Kind::Other => {}
             Kind::Mode { mode, reason } => {
                 if let Some(number) = record.u64(mode) {
-                    modes.push((stamp, number, reason.and_then(|r| record.u64(r))));
+                    let reason = reason.and_then(|r| record.u64(r));
+                    keep(
+                        &mut modes,
+                        &mut unlisted.mode_transitions,
+                        (stamp, number, reason),
+                    );
                 }
             }
             Kind::Err { subsystem, code } => {
                 if let (Some(subsystem), Some(code)) = (record.u64(subsystem), record.u64(code)) {
-                    errors.push((stamp, subsystem, code));
+                    keep(&mut errors, &mut unlisted.errors, (stamp, subsystem, code));
                 }
             }
             Kind::Ev { id } => {
                 if let Some(id) = record.u64(id) {
-                    events.push((stamp, id));
+                    keep(&mut events, &mut unlisted.events, (stamp, id));
                 }
             }
             Kind::Parm { name, value } => {
@@ -353,6 +393,7 @@ pub fn scan(data: &[u8], path: &str) -> Scan {
                 name: event_name(id),
             })
             .collect(),
+        unlisted,
         parameters: ParameterInfo {
             total: parm_total,
             unique,
@@ -377,11 +418,14 @@ pub fn parse_status(parse: &ParseInfo) -> &'static str {
     }
 }
 
-/// Renders the report as plain text for a terminal.
+/// Renders the report as plain text for a terminal. Text that comes from
+/// the log (the firmware banner) and the path are passed through
+/// [`sanitize_text`], so control characters in them cannot drive the
+/// terminal.
 pub fn render_text(report: &SummaryReport) -> String {
     let mut out = String::new();
     let p = &report.parse;
-    let _ = writeln!(out, "File:      {}", report.file.path);
+    let _ = writeln!(out, "File:      {}", sanitize_text(&report.file.path));
     let _ = writeln!(
         out,
         "Size:      {} bytes ({:.2} MiB)",
@@ -389,7 +433,7 @@ pub fn render_text(report: &SummaryReport) -> String {
         report.file.size_bytes as f64 / (1024.0 * 1024.0)
     );
     if let Some(firmware) = &report.firmware {
-        let _ = writeln!(out, "Firmware:  {firmware}");
+        let _ = writeln!(out, "Firmware:  {}", sanitize_text(firmware));
     }
     let _ = writeln!(
         out,
@@ -422,10 +466,25 @@ pub fn render_text(report: &SummaryReport) -> String {
         report.parameters.total, report.parameters.unique
     );
 
+    let heading = |name: &str, listed: usize, unlisted: u64| {
+        if unlisted == 0 {
+            format!("\n{name} ({listed}):")
+        } else {
+            format!(
+                "\n{name} ({}, the first {listed} listed):",
+                listed as u64 + unlisted
+            )
+        }
+    };
+    let u = &report.unlisted;
     let _ = writeln!(
         out,
-        "\nMode transitions ({}):",
-        report.mode_transitions.len()
+        "{}",
+        heading(
+            "Mode transitions",
+            report.mode_transitions.len(),
+            u.mode_transitions
+        )
     );
     for m in &report.mode_transitions {
         let reason = match (m.reason, m.reason_name) {
@@ -443,7 +502,7 @@ pub fn render_text(report: &SummaryReport) -> String {
         );
     }
 
-    let _ = writeln!(out, "\nErrors ({}):", report.errors.len());
+    let _ = writeln!(out, "{}", heading("Errors", report.errors.len(), u.errors));
     for e in &report.errors {
         let _ = writeln!(
             out,
@@ -456,7 +515,7 @@ pub fn render_text(report: &SummaryReport) -> String {
         );
     }
 
-    let _ = writeln!(out, "\nEvents ({}):", report.events.len());
+    let _ = writeln!(out, "{}", heading("Events", report.events.len(), u.events));
     for e in &report.events {
         let _ = writeln!(
             out,

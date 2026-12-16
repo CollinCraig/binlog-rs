@@ -373,9 +373,13 @@ fn finish(result: io::Result<()>, stderr: &mut dyn Write) -> u8 {
 }
 
 fn print_json<T: serde::Serialize>(report: &T, stdout: &mut dyn Write) -> io::Result<()> {
-    serde_json::to_writer_pretty(&mut *stdout, report).map_err(io::Error::from)?;
-    stdout.write_all(b"\n")?;
-    stdout.flush()
+    // Buffered: a locked standard output flushes at every line break, and
+    // pretty JSON breaks the line after every field, which made a large
+    // report one system call per line.
+    let mut writer = BufWriter::with_capacity(OUTPUT_BUFFER, stdout);
+    serde_json::to_writer_pretty(&mut writer, report).map_err(io::Error::from)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
 }
 
 /// Runs a command line and returns the process exit code.
@@ -572,6 +576,44 @@ mod tests {
 
     fn parse_line(line: &str) -> Result<Command, UsageError> {
         parse(&args(line))
+    }
+
+    /// BL-2: a report of millions of events used to be written one line
+    /// per system call (a locked stdout flushes at every line break), 40 s
+    /// for a 50 MB log. The JSON now goes out in buffer sized writes.
+    #[test]
+    fn json_reports_are_written_in_large_chunks() {
+        struct Counting {
+            writes: usize,
+            flushes: usize,
+            bytes: Vec<u8>,
+        }
+        impl Write for Counting {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+        let report: Vec<(u64, &str)> = (0..20_000).map(|i| (i, "ERR")).collect();
+        let mut out = Counting {
+            writes: 0,
+            flushes: 0,
+            bytes: Vec::new(),
+        };
+        print_json(&report, &mut out).unwrap();
+        let text = String::from_utf8(out.bytes).unwrap();
+        assert!(text.len() > 400_000, "{}", text.len());
+        assert!(text.ends_with("]\n"));
+        let parsed: Vec<(u64, String)> = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.len(), 20_000);
+        // About 2 writes per 256 KiB, against several per line unbuffered.
+        assert!(out.writes <= 8, "{} writes", out.writes);
+        assert!(out.flushes >= 1);
     }
 
     #[test]

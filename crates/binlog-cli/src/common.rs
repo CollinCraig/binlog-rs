@@ -1,6 +1,9 @@
 //! Pieces shared by the reports: verdicts, limits, parse statistics and
 //! small numeric helpers.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
 use binlog_core::{FormatDef, ParseStats, Record};
 use serde::Serialize;
 
@@ -8,6 +11,15 @@ use serde::Serialize;
 /// `health --json` and `diff --json`. It changes only when a field is removed or changes
 /// meaning; new fields may appear without a bump.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Most entries a report lists per kind of event: `summary`'s
+/// `mode_transitions`, `errors` and `events`, and `health`'s triage
+/// timeline. A real flight logs tens to hundreds of these. A crafted log
+/// can declare them as five byte records and repeat them millions of
+/// times, and listing every one would take memory many times the size of
+/// the file. Records past the limit are still counted, and the health
+/// timeline still grades them.
+pub const MAX_LISTED_EVENTS: usize = 10_000;
 
 /// Outcome of a health check. The order is by severity, so the worst of
 /// several verdicts is their maximum.
@@ -248,6 +260,48 @@ pub fn median(values: &mut [f64]) -> Option<f64> {
     percentile(values, 50.0)
 }
 
+/// True for a character that must not reach a terminal or a spreadsheet
+/// cell as is: C0 controls other than tab, DEL, C1 controls, and the
+/// Unicode marks that reorder bidirectional text.
+fn is_unsafe_char(c: char) -> bool {
+    (c.is_control() && c != '\t')
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Makes text from a log safe to print.
+///
+/// Strings in a log (the `MSG` banner, `PARM` names, column names) are
+/// written by whoever made the file. Printed raw, an escape sequence in
+/// one can retitle the terminal, move the cursor, erase report lines or
+/// draw fake ones, and a line break can forge a whole line. Every control
+/// character other than tab (C0, DEL and C1) and every bidirectional
+/// override becomes a visible escape: `\x1b` for a code below 0x100,
+/// `\u{202e}` above. Other text, including non-ASCII letters, is kept.
+/// Returns the input unchanged, without allocating, when there is nothing
+/// to replace.
+///
+/// JSON output needs none of this: the serializer escapes control
+/// characters itself.
+pub fn sanitize_text(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(is_unsafe_char) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if !is_unsafe_char(c) {
+            out.push(c);
+        } else if u32::from(c) < 0x100 {
+            let _ = write!(out, "\\x{:02x}", u32::from(c));
+        } else {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+        }
+    }
+    Cow::Owned(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +364,33 @@ mod tests {
         assert_eq!(round_opt(Some(f64::INFINITY), 2), None);
         assert_eq!(round_opt(Some(2.005), 1), Some(2.0));
         assert_eq!(round_opt(None, 1), None);
+    }
+
+    #[test]
+    fn sanitize_text_escapes_controls_and_keeps_text() {
+        // Clean text, tabs and non-ASCII letters pass through, borrowed.
+        for clean in [
+            "ArduCopter V4.5.7 (abc)",
+            "tab\there",
+            "caf\u{e9} \u{4e2d}",
+            "",
+        ] {
+            assert!(matches!(sanitize_text(clean), Cow::Borrowed(t) if t == clean));
+        }
+        // BL-4: an OSC title change, cursor movement, erase and colour.
+        let hostile = "V4.5.7 \x1b]0;PWNED\x07\x1b[2K\x1b[1A\x1b[31mFAKE\x1b[0m";
+        let safe = sanitize_text(hostile);
+        assert_eq!(
+            safe,
+            "V4.5.7 \\x1b]0;PWNED\\x07\\x1b[2K\\x1b[1A\\x1b[31mFAKE\\x1b[0m"
+        );
+        assert!(!safe.chars().any(|c| c.is_control()));
+        // Line breaks cannot forge a report line; DEL, NUL, C1 CSI and a
+        // right-to-left override are escaped too.
+        assert_eq!(
+            sanitize_text("a\nCombined:  PASS\r\0\x7f\u{9b}\u{202e}"),
+            "a\\x0aCombined:  PASS\\x0d\\x00\\x7f\\x9b\\u{202e}"
+        );
     }
 
     #[test]

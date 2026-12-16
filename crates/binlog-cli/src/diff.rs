@@ -24,7 +24,10 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use crate::common::{round_to, FileInfo, ParseInfo, ToolInfo, Verdict, SCHEMA_VERSION};
+use crate::common::{
+    round_to, sanitize_text, FileInfo, ParseInfo, ToolInfo, Verdict, MAX_LISTED_EVENTS,
+    SCHEMA_VERSION,
+};
 use crate::health::vibration::PeakReport;
 use crate::health::{self, HealthOptions, HealthReport, Verdicts};
 use crate::names::{error_code_name, error_subsystem_name, event_name};
@@ -900,6 +903,12 @@ fn build(b: &Side, c: &Side, tolerance_pct: f64) -> DiffReport {
                 "the {role} log is {status}: its figures cover what could be read"
             ));
         }
+        if !side.summary.unlisted.is_empty() {
+            notes.push(format!(
+                "the {role} log has more than {MAX_LISTED_EVENTS} MODE, ERR or EV records of \
+                 one kind: its error, mode and event counts cover the first {MAX_LISTED_EVENTS}"
+            ));
+        }
     }
 
     DiffReport {
@@ -932,8 +941,8 @@ fn side_line(side: &SideInfo) -> String {
         .map_or(String::from("unknown duration"), |d| format!("{d:.1} s"));
     format!(
         "{} ({}, {duration}, overall {})",
-        side.file.path,
-        side.firmware.as_deref().unwrap_or("unknown firmware"),
+        sanitize_text(&side.file.path),
+        sanitize_text(side.firmware.as_deref().unwrap_or("unknown firmware")),
         side.overall.label().to_uppercase()
     )
 }
@@ -942,7 +951,10 @@ fn cell(value: Option<f64>) -> String {
     value.map_or(String::from("n/a"), number)
 }
 
-/// Renders the report as plain text for a terminal.
+/// Renders the report as plain text for a terminal. Text that comes from
+/// the logs (firmware banners, parameter names, and the notes that quote
+/// them) and the paths are passed through [`sanitize_text`], so control
+/// characters in them cannot drive the terminal or forge a result line.
 pub fn render_text(report: &DiffReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Baseline:  {}", side_line(&report.baseline));
@@ -961,10 +973,10 @@ pub fn render_text(report: &DiffReport) -> String {
         ),
     };
     for line in &report.regressions {
-        let _ = writeln!(out, "  ! {line}");
+        let _ = writeln!(out, "  ! {}", sanitize_text(line));
     }
     for line in &report.notes {
-        let _ = writeln!(out, "  note: {line}");
+        let _ = writeln!(out, "  note: {}", sanitize_text(line));
     }
 
     let _ = writeln!(out, "\nVerdicts:");
@@ -1077,7 +1089,7 @@ pub fn render_text(report: &DiffReport) -> String {
             let _ = writeln!(
                 out,
                 "  ~ {:<16} {} -> {}",
-                change.name,
+                sanitize_text(&change.name),
                 parameter(change.baseline),
                 parameter(change.candidate)
             );
@@ -1086,7 +1098,7 @@ pub fn render_text(report: &DiffReport) -> String {
             let _ = writeln!(
                 out,
                 "  + {:<16} {}",
-                change.name,
+                sanitize_text(&change.name),
                 parameter(change.candidate)
             );
         }
@@ -1094,7 +1106,7 @@ pub fn render_text(report: &DiffReport) -> String {
             let _ = writeln!(
                 out,
                 "  - {:<16} {}",
-                change.name,
+                sanitize_text(&change.name),
                 parameter(change.baseline)
             );
         }

@@ -1,5 +1,6 @@
 //! Additional post-flight triage indicators. All timestamps are boot microseconds.
 use super::integer_scale;
+use crate::common::MAX_LISTED_EVENTS;
 use crate::names::{error_code_name, error_subsystem_name, event_name, Vehicle};
 use crate::Verdict;
 use binlog_core::Record;
@@ -32,7 +33,7 @@ const LIMITS: Thresholds = Thresholds {
 };
 
 /// Time-ordered evidence for an error, vehicle event, or primary lane change.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct Event {
     time_us: Option<u64>,
     source: &'static str,
@@ -53,6 +54,11 @@ pub struct Report {
     /// Worst recorded event or primary lane change.
     pub timeline: Verdict,
     events: Vec<Event>,
+    /// Events left out of `events` past [`MAX_LISTED_EVENTS`]. They still
+    /// count towards `timeline` and its reason. Only in the JSON when
+    /// something was left out.
+    #[serde(skip_serializing_if = "is_zero")]
+    events_unlisted: u64,
     /// Abrupt pack voltage loss.
     pub voltage_dips: Verdict,
     max_drop_fraction: Option<f64>,
@@ -73,13 +79,54 @@ impl Report {
     }
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// The timeline evidence: the first [`MAX_LISTED_EVENTS`] events in
+/// arrival order, plus what grading needs from all of them. Keeping every
+/// event would let a log of millions of five byte `ERR` records take
+/// memory many times its size.
+#[derive(Default, Debug)]
+struct Events {
+    listed: Vec<Event>,
+    unlisted: u64,
+    /// Events at warn or worse, listed or not.
+    warnings: usize,
+    /// The event that sets the timeline verdict: the worst verdict, then
+    /// the earliest time (untimed last), then the first to arrive. That is
+    /// the first worst event of the list sorted by time.
+    worst: Option<Event>,
+}
+
+impl Events {
+    fn push(&mut self, event: Event) {
+        let order = |e: &Event| (e.time_us.is_none(), e.time_us);
+        if event.verdict >= Verdict::Warn {
+            self.warnings += 1;
+        }
+        let replaces = self.worst.as_ref().is_none_or(|worst| {
+            event.verdict > worst.verdict
+                || (event.verdict == worst.verdict && order(&event) < order(worst))
+        });
+        if replaces {
+            self.worst = Some(event);
+        }
+        if self.listed.len() < MAX_LISTED_EVENTS {
+            self.listed.push(event);
+        } else {
+            self.unlisted += 1;
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Collector {
     mag: Vec<(u64, f64)>,
     current: [Vec<(u64, f64)>; 2],
     voltage: [Vec<(u64, f64)>; 2],
     lanes: [Vec<(u64, i64)>; 2],
-    events: Vec<Event>,
+    events: Events,
     spread: Option<u64>,
     ceiling: usize,
 }
@@ -244,6 +291,7 @@ impl Collector {
             })
             .max_by(|x, y| x.0.total_cmp(&y.0));
         self.events
+            .listed
             .sort_by_key(|e| (e.time_us.is_none(), e.time_us));
         let mut reasons = Vec::new();
         if let Some(r) = correlation.filter(|_| compass >= Verdict::Warn) {
@@ -252,11 +300,7 @@ impl Collector {
                 pairs.len()
             ));
         }
-        if let Some(event) = self
-            .events
-            .iter()
-            .min_by_key(|e| std::cmp::Reverse(e.verdict))
-        {
+        if let Some(event) = self.events.worst {
             timeline = event.verdict;
             if timeline >= Verdict::Warn {
                 let mut reason = format!("timeline: {}", event.source);
@@ -279,12 +323,7 @@ impl Collector {
                 if let Some(t) = event.time_us {
                     let _ = write!(reason, " time_us={t}");
                 }
-                let extra = self
-                    .events
-                    .iter()
-                    .filter(|e| e.verdict >= Verdict::Warn)
-                    .count()
-                    - 1;
+                let extra = self.events.warnings - 1;
                 if extra > 0 {
                     let _ = write!(reason, " (+{extra} more)");
                 }
@@ -311,7 +350,8 @@ impl Collector {
             timeline,
             reasons,
             thresholds: LIMITS,
-            events: self.events,
+            events: self.events.listed,
+            events_unlisted: self.events.unlisted,
             voltage_dips: dip.map_or(Verdict::NoData, |(drop, _)| {
                 if drop >= LIMITS.drop_fail {
                     Verdict::Fail

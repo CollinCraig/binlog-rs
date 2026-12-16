@@ -385,16 +385,23 @@ fn accel_axis(values: &[f32], sample_rate: Option<f64>) -> (AccelAxis, bool) {
     (axis, rms.is_some())
 }
 
+/// Largest FFT window, as a power of two exponent: 65,536 points. That is
+/// 2.56 s of data up to about 36 kHz, well past any accelerometer log
+/// rate. The sample rate comes from the log's timestamps, so without a cap
+/// a log with 1 microsecond steps would ask for a window of millions of
+/// points.
+pub const MAX_WINDOW_EXPONENT: f64 = 16.0;
+
 /// FFT window for a sample rate and signal length: the power of two
-/// nearest to 2.56 s of data (1024 points at 400 Hz), at least 64 and at
-/// most the signal. Nearest, not rounded down, so that a rate estimate of
-/// 399.99 Hz picks the same window as 400.00 Hz.
+/// nearest to 2.56 s of data (1024 points at 400 Hz), at least 64, at most
+/// 65,536 and at most the signal. Nearest, not rounded down, so that a
+/// rate estimate of 399.99 Hz picks the same window as 400.00 Hz.
 pub fn window_size(sample_rate: f64, samples: usize) -> usize {
     let exponent = (sample_rate * 2.56)
         .max(64.0)
         .log2()
         .round()
-        .clamp(6.0, 24.0);
+        .clamp(6.0, MAX_WINDOW_EXPONENT);
     let target = 1usize << exponent as u32;
     target.min(floor_pow2(samples))
 }
@@ -556,11 +563,15 @@ pub fn analyze(
         if acc.samples == 0 {
             continue;
         }
+        // The float to integer cast saturates, so one absurd counter reads
+        // u64::MAX. The sum saturates too: a wrapping sum could turn such a
+        // log into a small count that passes, and it panics in builds with
+        // overflow checks.
         let clips = match acc.clip_first {
             Some(first) => (acc.clip_last - first).max(0.0) as u64,
             None => 0,
         };
-        clip_count += clips;
+        clip_count = clip_count.saturating_add(clips);
         let [x, y, z] = [
             acc.axes[0].stats(),
             acc.axes[1].stats(),
@@ -728,6 +739,11 @@ mod tests {
         assert_eq!(window_size(50.0, 5000), 128);
         assert_eq!(window_size(400.0, 700), 512);
         assert_eq!(window_size(25.0, 40), 32);
+        // BL-1: the rate comes from the log's timestamps; 1 us steps are
+        // 1 MHz, which used to ask for a 2^21 point window.
+        assert_eq!(window_size(1e6, 1 << 21), 65_536);
+        assert_eq!(window_size(30_000.0, 1 << 21), 65_536);
+        assert_eq!(window_size(8_000.0, 1 << 21), 16_384);
     }
 
     #[test]
@@ -889,6 +905,31 @@ mod tests {
         assert!(report.reasons[0].contains("3 accelerometer clipping events"));
         assert_eq!(run([5.0, 5.0, 5.0], &[0.0, 150.0]).verdict, Verdict::Fail);
         assert_eq!(run([5.0, 5.0, 5.0], &[7.0, 7.0]).verdict, Verdict::Pass);
+    }
+
+    /// BL-3: one IMU's counter at u64::MAX (the cast saturates) plus a
+    /// second IMU's single clip wrapped the sum to 0 in release builds, a
+    /// pass under `--strict`, and panicked with overflow checks on.
+    #[test]
+    fn clip_sum_saturates_instead_of_wrapping() {
+        let no_accel = BTreeMap::new();
+        let mut map = BTreeMap::new();
+        map.insert(0u8, vibe([5.0, 5.0, 5.0], &[0.0, u64::MAX as f64]));
+        map.insert(1u8, vibe([5.0, 5.0, 5.0], &[0.0, 1.0]));
+        let report = analyze(&map, &no_accel);
+        assert_eq!(report.vibe[0].clip_count, u64::MAX);
+        assert_eq!(report.vibe[1].clip_count, 1);
+        assert_eq!(report.clip_count, u64::MAX);
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert!(report.reasons[0].starts_with("18446744073709551615 accelerometer clipping"));
+
+        // A counter past u64::MAX, and infinity, which is never collected.
+        map.insert(0u8, vibe([5.0, 5.0, 5.0], &[0.0, 1e30]));
+        map.insert(2u8, vibe([5.0, 5.0, 5.0], &[0.0, f64::INFINITY, 2.0]));
+        let report = analyze(&map, &no_accel);
+        assert_eq!(report.clip_count, u64::MAX);
+        assert_eq!(report.vibe[2].clip_count, 2);
+        assert_eq!(report.verdict, Verdict::Fail);
     }
 
     #[test]

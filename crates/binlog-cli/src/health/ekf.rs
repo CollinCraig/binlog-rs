@@ -65,6 +65,53 @@ pub struct EkfSample {
 /// Samples per EKF core.
 pub type EkfCores = BTreeMap<u8, Vec<EkfSample>>;
 
+/// Samples per block of a [`SampleBlocks`]: 65,536 samples, 5 MiB.
+const BLOCK_SAMPLES: usize = 1 << 16;
+
+/// The samples of one core as `health` collects them, in blocks of at
+/// most [`BLOCK_SAMPLES`].
+///
+/// A `Vec` doubles its capacity as it grows and copies itself each time,
+/// so while a log of millions of tiny `XKF4` records was read the samples
+/// took up to three times their size. Blocks are never copied and waste at
+/// most one block. The first block starts small, so a short log stays
+/// small.
+#[derive(Debug, Default)]
+pub(crate) struct SampleBlocks {
+    blocks: Vec<Vec<EkfSample>>,
+}
+
+impl SampleBlocks {
+    /// Appends one sample.
+    pub(crate) fn push(&mut self, sample: EkfSample) {
+        match self.blocks.last_mut() {
+            Some(block) if block.len() < BLOCK_SAMPLES => block.push(sample),
+            last => {
+                let mut block = if last.is_none() {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(BLOCK_SAMPLES)
+                };
+                block.push(sample);
+                self.blocks.push(block);
+            }
+        }
+    }
+
+    /// True if no sample was collected.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+}
+
+/// One core's samples as consecutive blocks; a plain `Vec` is one block.
+type Blocks<'a> = &'a [Vec<EkfSample>];
+
+/// Number of samples in a core's blocks.
+fn sample_count(blocks: Blocks<'_>) -> usize {
+    blocks.iter().map(Vec::len).sum()
+}
+
 /// Statistics of one innovation test ratio.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct RatioStats {
@@ -162,8 +209,14 @@ pub struct EkfReport {
     pub thresholds: EkfThresholds,
 }
 
-fn ratio_stats(samples: &[EkfSample], pick: impl Fn(&EkfSample) -> f64) -> RatioStats {
-    let mut values: Vec<f64> = Vec::with_capacity(samples.len());
+/// Statistics of one ratio. `values` is scratch space for the percentile,
+/// shared by the four ratios so that it is allocated once.
+fn ratio_stats<'a>(
+    samples: impl Iterator<Item = &'a EkfSample>,
+    values: &mut Vec<f64>,
+    pick: impl Fn(&EkfSample) -> f64,
+) -> RatioStats {
+    values.clear();
     let mut peak = f64::NEG_INFINITY;
     let mut t_peak = 0u64;
     let mut sum = 0.0;
@@ -190,22 +243,29 @@ fn ratio_stats(samples: &[EkfSample], pick: impl Fn(&EkfSample) -> f64) -> Ratio
     let mean = sum / values.len() as f64;
     RatioStats {
         peak: round_to(peak, 4),
-        p95: round_to(percentile(&mut values, 95.0).unwrap_or(peak), 4),
+        p95: round_to(percentile(values, 95.0).unwrap_or(peak), 4),
         mean: round_to(mean, 4),
         t_peak_s: round_to(t_peak as f64 / 1e6, 3),
     }
 }
 
-fn ratios(samples: &[EkfSample]) -> Ratios {
+/// The ratios of `len` samples. The samples are borrowed, never copied: a
+/// crafted log can hold millions of tiny `XKF4` records.
+fn ratios<'a, I>(samples: I, len: usize) -> Ratios
+where
+    I: Iterator<Item = &'a EkfSample> + Clone,
+{
+    let mut values = Vec::with_capacity(len);
     Ratios {
-        sv: ratio_stats(samples, |s| s.sv),
-        sp: ratio_stats(samples, |s| s.sp),
-        sh: ratio_stats(samples, |s| s.sh),
-        sm: ratio_stats(samples, |s| s.sm),
+        sv: ratio_stats(samples.clone(), &mut values, |s| s.sv),
+        sp: ratio_stats(samples.clone(), &mut values, |s| s.sp),
+        sh: ratio_stats(samples.clone(), &mut values, |s| s.sh),
+        sm: ratio_stats(samples, &mut values, |s| s.sm),
     }
 }
 
-fn flags(samples: &[EkfSample]) -> StatusFlags {
+fn flags<'a>(samples: impl Iterator<Item = &'a EkfSample>) -> StatusFlags {
+    let mut empty = true;
     let mut out = StatusFlags {
         fault_status_or: 0,
         fault_samples: 0,
@@ -215,6 +275,7 @@ fn flags(samples: &[EkfSample]) -> StatusFlags {
         solution_status_or: 0,
     };
     for sample in samples {
+        empty = false;
         out.fault_status_or |= sample.fs;
         out.fault_samples += u64::from(sample.fs != 0);
         out.timeout_status_or |= sample.ts;
@@ -222,7 +283,7 @@ fn flags(samples: &[EkfSample]) -> StatusFlags {
         out.solution_status_and &= sample.ss;
         out.solution_status_or |= sample.ss;
     }
-    if samples.is_empty() {
+    if empty {
         out.solution_status_and = 0;
     }
     out
@@ -230,13 +291,34 @@ fn flags(samples: &[EkfSample]) -> StatusFlags {
 
 /// Builds the estimator section from the collected samples.
 pub fn analyze(family: Option<EkfFamily>, cores: &EkfCores) -> EkfReport {
+    let cores: Vec<(u8, Blocks<'_>)> = cores
+        .iter()
+        .map(|(&core, samples)| (core, std::slice::from_ref(samples)))
+        .collect();
+    analyze_blocks(family, &cores)
+}
+
+/// [`analyze`] on the blocks `health` collects.
+pub(crate) fn analyze_collected(
+    family: Option<EkfFamily>,
+    cores: &BTreeMap<u8, SampleBlocks>,
+) -> EkfReport {
+    let cores: Vec<(u8, Blocks<'_>)> = cores
+        .iter()
+        .map(|(&core, samples)| (core, samples.blocks.as_slice()))
+        .collect();
+    analyze_blocks(family, &cores)
+}
+
+/// The analysis, on each core's samples in blocks, cores in ascending order.
+fn analyze_blocks(family: Option<EkfFamily>, cores: &[(u8, Blocks<'_>)]) -> EkfReport {
     let thresholds = EkfThresholds {
         innovation_ratio: INNOVATION_LIMIT,
         lane_switches: LANE_SWITCH_LIMIT,
         fault_fail_mask: FAULT_FAIL_MASK,
         fault_warn_mask: FAULT_WARN_MASK,
     };
-    let total: usize = cores.values().map(Vec::len).sum();
+    let total: usize = cores.iter().map(|(_, blocks)| sample_count(blocks)).sum();
     let Some(family) = family.filter(|_| total > 0) else {
         return EkfReport {
             verdict: Verdict::NoData,
@@ -255,30 +337,32 @@ pub fn analyze(family: Option<EkfFamily>, cores: &EkfCores) -> EkfReport {
 
     let core_reports: Vec<CoreReport> = cores
         .iter()
-        .filter(|(_, samples)| !samples.is_empty())
-        .map(|(&core, samples)| CoreReport {
+        .map(|&(core, blocks)| (core, blocks, sample_count(blocks)))
+        .filter(|&(_, _, len)| len > 0)
+        .map(|(core, blocks, len)| CoreReport {
             core,
-            samples: samples.len(),
-            ratios: ratios(samples),
-            flags: flags(samples),
+            samples: len,
+            ratios: ratios(blocks.iter().flatten(), len),
+            flags: flags(blocks.iter().flatten()),
         })
         .collect();
 
     // Grade the records written by whichever core was primary at the time.
-    let mut primary: Vec<EkfSample> = cores
+    // References, not copies: 8 bytes per sample instead of 80.
+    let mut primary: Vec<&EkfSample> = cores
         .iter()
-        .flat_map(|(&core, samples)| {
-            samples
+        .flat_map(|&(core, blocks)| {
+            blocks
                 .iter()
+                .flatten()
                 .filter(move |s| s.pi == Some(i64::from(core)))
-                .copied()
         })
         .collect();
     let selection = if primary.is_empty() {
         primary = cores
-            .values()
-            .find(|samples| !samples.is_empty())
-            .cloned()
+            .iter()
+            .find(|(_, blocks)| sample_count(blocks) > 0)
+            .map(|(_, blocks)| blocks.iter().flatten().collect())
             .unwrap_or_default();
         "first_core"
     } else {
@@ -290,8 +374,8 @@ pub fn analyze(family: Option<EkfFamily>, cores: &EkfCores) -> EkfReport {
         .filter(|w| w[0].pi.is_some() && w[1].pi.is_some() && w[0].pi != w[1].pi)
         .count() as u64;
 
-    let graded = ratios(&primary);
-    let graded_flags = flags(&primary);
+    let graded = ratios(primary.iter().copied(), primary.len());
+    let graded_flags = flags(primary.iter().copied());
     let named = [
         ("velocity (SV)", graded.sv),
         ("position (SP)", graded.sp),
@@ -368,6 +452,74 @@ mod tests {
 
     fn cores(per_core: &[(u8, Vec<EkfSample>)]) -> EkfCores {
         per_core.iter().cloned().collect()
+    }
+
+    /// BL-2: `health` collects into blocks instead of one `Vec` per core.
+    /// The report must not change, across block edges, primary core
+    /// switches and repeated timestamps.
+    #[test]
+    fn blocks_give_the_same_report_as_vecs() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let per_core = BLOCK_SAMPLES + BLOCK_SAMPLES / 2 + 7;
+        let mut vecs = EkfCores::new();
+        let mut blocks: BTreeMap<u8, SampleBlocks> = BTreeMap::new();
+        for i in 0..per_core as u64 {
+            // The primary core changes every 1000 records.
+            let primary = (i / 1000 % 3) as i64;
+            for core in 0..3u8 {
+                let r = next();
+                let s = EkfSample {
+                    // Pairs of records share a timestamp.
+                    t_us: i / 2 * 10_000,
+                    sv: (r % 1000) as f64 * 0.001,
+                    sp: (r >> 10 & 0xfff) as f64 * 0.0005,
+                    sh: if r % 97 == 0 {
+                        f64::NAN
+                    } else {
+                        (r >> 22 & 0xff) as f64 * 0.01
+                    },
+                    sm: (r >> 30 & 0x3ff) as f64 * 0.002,
+                    fs: u64::from(r % 5000 == 0) << 2,
+                    ts: r >> 40 & 0x3,
+                    ss: r >> 50 & 0x3ff,
+                    pi: (r % 11 != 0).then_some(primary),
+                };
+                vecs.entry(core).or_default().push(s);
+                blocks.entry(core).or_default().push(s);
+            }
+        }
+        // No block grows past its size: nothing doubles or copies.
+        for samples in blocks.values() {
+            assert_eq!(samples.blocks.len(), 2);
+            assert!(samples.blocks.iter().all(|b| b.capacity() <= BLOCK_SAMPLES));
+        }
+        let json = |r: &EkfReport| serde_json::to_string(r).unwrap();
+        let from_vecs = analyze(Some(EkfFamily::Xkf), &vecs);
+        let from_blocks = analyze_collected(Some(EkfFamily::Xkf), &blocks);
+        assert_eq!(json(&from_vecs), json(&from_blocks));
+        assert_eq!(from_blocks.selection, Some("primary_core"));
+        assert!(from_blocks.lane_switches > 0);
+
+        // The first core fallback, without a primary core index.
+        for samples in vecs.values_mut() {
+            samples.iter_mut().for_each(|s| s.pi = None);
+        }
+        let mut blocks: BTreeMap<u8, SampleBlocks> = BTreeMap::new();
+        for (&core, samples) in &vecs {
+            samples
+                .iter()
+                .for_each(|s| blocks.entry(core).or_default().push(*s));
+        }
+        let from_vecs = analyze(Some(EkfFamily::Nkf), &vecs);
+        let from_blocks = analyze_collected(Some(EkfFamily::Nkf), &blocks);
+        assert_eq!(json(&from_vecs), json(&from_blocks));
+        assert_eq!(from_blocks.selection, Some("first_core"));
     }
 
     #[test]

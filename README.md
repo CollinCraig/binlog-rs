@@ -365,6 +365,15 @@ $ binlog export flight.bin --type IMU,VIBE --format jsonl --output imu_vibe.json
 * `FILE.Data` is a 64-byte binary chunk that may contain NUL bytes. Both
   formats write all 64 bytes as 128 lowercase hex digits; the first `Length`
   bytes of each chunk are valid.
+* CSV text cells (string columns and header names, never numeric columns)
+  are made safe to open in a spreadsheet, since a log can carry any text.
+  Control characters other than tab are written as visible escapes such as
+  `\x1b`. A cell that starts with `=`, `+`, `-`, `@`, tab or carriage return,
+  which Excel and LibreOffice would evaluate as a formula, gets a leading `'`
+  and is quoted: `"'=HYPERLINK(...)"`. `FILE.FileName` paths such as
+  `@SYS/uarts.txt` get the prefix too. JSON Lines keeps every string exact
+  (in JSON escapes); library callers can turn the CSV guard off with
+  `ExportOptions::raw_text`.
 
 ## Health checks
 
@@ -412,8 +421,10 @@ The accelerometer spectrum is a Welch estimate on the primary IMU (`AccX`,
 * pure Rust radix-2 Cooley-Tukey FFT with no external FFT dependency,
 * periodic Hann window, 50% overlap, linear detrend per segment,
 * window size: power of two nearest to 2.56 s of data (1024 samples at 400 Hz),
-  minimum 64 samples (falls back to a single-window periodogram if only one
-  window fits; requires at least 32 samples),
+  minimum 64 and maximum 65,536 samples (2.56 s up to about 36 kHz; the cap
+  stops a log with microsecond timestamp steps from asking for a
+  multi-million point window), falls back to a single-window periodogram if
+  only one window fits; requires at least 32 samples,
 * one-sided PSD `2 |X|^2 / (fs * sum(w^2))` in (m/s/s)^2/Hz and amplitude
   spectrum `2 |X| / sum(w)` in m/s/s,
 * sample rate estimated from logged timestamps (mean of steps within 50% of the
@@ -517,9 +528,17 @@ always holds.
 | `mode_transitions[]` | `time_us`, `time_s`, `mode`, `name`, `reason`, `reason_name` |
 | `errors[]` | `time_us`, `time_s`, `subsystem`, `subsystem_name`, `code`, `code_name` |
 | `events[]` | `time_us`, `time_s`, `id`, `name` |
+| `unlisted` | `mode_transitions`, `errors`, `events`: records counted but left out of the lists above (only present when one is not zero) |
 | `parameters` | `total`, `unique` |
 
 `time_s` in `summary` is relative to the first timestamp in the log.
+
+`mode_transitions`, `errors` and `events` list at most the first 10,000
+records each, in log order. A real flight logs tens to hundreds; a crafted
+log can repeat 5-byte `ERR` records millions of times, and listing all of
+them would take memory many times the file size. Records past the limit
+are counted in `unlisted`. `diff` compares error, mode and event counts
+over the listed records and adds a note when a log went past the limit.
 
 ### health
 
@@ -672,6 +691,10 @@ Notes for consumers:
 * `reasons` (on each core subsystem and on `triage`) lists what triggered a
   warning or failure. In `triage.events[]`, `code` holds `ERR.ECode`, `EV.Id`,
   or the new primary EKF lane (`PI`), depending on `source`.
+* `triage.events[]` lists at most the first 10,000 events in arrival order,
+  sorted by time. The rest are counted in `triage.events_unlisted` (only
+  present when not zero) and still count towards `triage.timeline` and its
+  reason, so a failure past the limit is not missed.
 * `t_peak_s` and `t_min_s` are seconds since boot (`TimeUS / 1e6`).
   `triage.events[].time_us` and `triage.dip_time_us` are boot microseconds
   (`dip_time_us` is `null` unless the worst voltage drop reaches 10%).
@@ -920,6 +943,32 @@ plus any series collected by `binlog health` (comfortable for
 tens-of-megabytes flight logs on a multi-gigabyte companion computer, but not
 intended for multi-gigabyte logs on low-RAM boards).
 
+### Untrusted logs
+
+A log is written by whoever made the file, and reports often run on logs
+someone else shared (a forum post, an upload to a CI job). Beyond the
+parser's bounds checks:
+
+* Text reports pass log text (the `MSG` firmware banner, `PARM` names, and
+  the `diff` notes that quote them) and file paths through one sanitizer:
+  control characters other than tab, DEL, C1 controls and bidirectional
+  overrides print as visible escapes (`\x1b`, `\u{202e}`), so a log cannot
+  retitle the terminal, move the cursor or forge a verdict line. JSON output
+  is unchanged; the serializer already escapes these.
+* CSV export guards text cells against spreadsheet formulas (see
+  [export](#export)).
+* The spectrum's peak search is linear in the number of bins and the FFT
+  window is capped at 65,536 points, so a crafted spectrum cannot make
+  `health` or `diff` run for minutes.
+* Event lists in reports are capped at 10,000 entries per kind, and EKF
+  samples are collected in fixed-size blocks, so memory stays bounded by the
+  series `health` needs. A crafted log of millions of 7-byte `XKF4` records
+  still costs about 15 times its size (80 bytes of exact state per sample);
+  real `XKF4` records are about 44 bytes.
+* Counters derived from log values (for example the clip count summed over
+  IMUs) saturate instead of wrapping, so an absurd value cannot turn a
+  failure into a pass.
+
 ## Format specifiers
 
 Widths and scaling follow ArduPilot's `LogStructure.h` and were checked against
@@ -983,7 +1032,12 @@ logs covering:
   hits, and `--strict` exit codes),
 * the comparison rules, exit codes and deterministic JSON of `diff`,
 * end-to-end `binlog` CLI commands (`summary`, `health`, `diff`, `export`
-  including same-file `--output` protection, usage and I/O error handling).
+  including same-file `--output` protection, usage and I/O error handling),
+* crafted hostile logs (`crates/binlog-cli/tests/security.rs`): a comb
+  spectrum that made the peak search quadratic, millions of tiny `ERR` and
+  `XKF4` records, a clip counter at `u64::MAX`, terminal escape sequences in
+  the firmware banner and parameter names, and spreadsheet formulas in CSV
+  text.
 
 Eleven of the tests are property tests (`crates/binlog-cli/tests/properties.rs`,
 [proptest](https://crates.io/crates/proptest) pinned to 1.6.0). They generate

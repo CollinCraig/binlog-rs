@@ -279,9 +279,10 @@ pub fn top_peaks(spectrum: &Spectrum, min_frequency: f64, count: usize) -> Vec<P
     }
     let floor = (highest * 0.05).max(1e-300);
 
+    let prominences = prominences(range);
     let mut found: Vec<usize> = (1..range.len() - 1)
         .filter(|&i| range[i] > range[i - 1] && range[i] >= range[i + 1])
-        .filter(|&i| prominence(range, i) >= floor)
+        .filter(|&i| prominences[i] >= floor)
         .collect();
     if found.is_empty() {
         let best = range
@@ -309,24 +310,50 @@ pub fn top_peaks(spectrum: &Spectrum, min_frequency: f64, count: usize) -> Vec<P
         .collect()
 }
 
-/// Height of the local maximum at `i` above the higher of its two bases.
-fn prominence(values: &[f64], i: usize) -> f64 {
-    let height = values[i];
-    let mut left_min = height;
-    for &v in values[..i].iter().rev() {
-        if v > height {
-            break;
+/// Height of every bin above the higher of its two bases, in O(n).
+///
+/// The base on one side is the lowest value between the bin and the
+/// nearest strictly higher bin on that side (or the edge of the range),
+/// the bin itself included. Scanning outwards from every local maximum
+/// finds the same bases, but takes quadratic time on a crafted spectrum
+/// (a comb of peaks rising with frequency); a stack of falling values
+/// finds every base in one pass per side.
+///
+/// NaN bins are neither a barrier nor a base, as in the scan. A NaN bin
+/// gets NaN, which never passes the prominence floor.
+fn prominences(values: &[f64]) -> Vec<f64> {
+    /// Pushes the next bin and returns its base on the side already seen.
+    /// The stack holds (height, lowest value since the entry below), with
+    /// heights strictly falling from the bottom to the top.
+    fn base(stack: &mut Vec<(f64, f64)>, height: f64) -> f64 {
+        let mut low = height;
+        while let Some(&(top, top_low)) = stack.last() {
+            if top > height {
+                break;
+            }
+            low = low.min(top_low);
+            stack.pop();
         }
-        left_min = left_min.min(v);
+        stack.push((height, low));
+        low
     }
-    let mut right_min = height;
-    for &v in &values[i + 1..] {
-        if v > height {
-            break;
+
+    let mut out = vec![f64::NAN; values.len()];
+    let mut stack: Vec<(f64, f64)> = Vec::new();
+    // Left bases first, kept in `out`.
+    for (slot, &height) in out.iter_mut().zip(values) {
+        if !height.is_nan() {
+            *slot = base(&mut stack, height);
         }
-        right_min = right_min.min(v);
     }
-    height - left_min.max(right_min)
+    stack.clear();
+    for (slot, &height) in out.iter_mut().zip(values).rev() {
+        if !height.is_nan() {
+            let right = base(&mut stack, height);
+            *slot = height - (*slot).max(right);
+        }
+    }
+    out
 }
 
 /// Fits a parabola through the logarithms of a peak bin and its two
@@ -562,6 +589,99 @@ mod tests {
         let mean = spectrum.psd[1..128].iter().sum::<f64>() / 127.0;
         assert!((mean / expected - 1.0).abs() < 0.02, "{mean} vs {expected}");
         assert!((spectrum.total_power() * 12.0 - 1.0).abs() < 0.02);
+    }
+
+    /// The direct scan `prominences` replaced (quadratic on a comb).
+    fn prominence_by_scan(values: &[f64], i: usize) -> f64 {
+        let height = values[i];
+        let mut left_min = height;
+        for &v in values[..i].iter().rev() {
+            if v > height {
+                break;
+            }
+            left_min = left_min.min(v);
+        }
+        let mut right_min = height;
+        for &v in &values[i + 1..] {
+            if v > height {
+                break;
+            }
+            right_min = right_min.min(v);
+        }
+        height - left_min.max(right_min)
+    }
+
+    #[test]
+    fn prominences_match_the_direct_scan() {
+        // Small integers make ties and plateaus common; NaN, infinities and
+        // zeros are mixed in.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..2000 {
+            let len = (next() % 64) as usize;
+            let values: Vec<f64> = (0..len)
+                .map(|_| match next() % 23 {
+                    0 => f64::NAN,
+                    1 => f64::INFINITY,
+                    2 => 0.0,
+                    r => (r % 7) as f64 + if case % 2 == 0 { 0.0 } else { 0.5 },
+                })
+                .collect();
+            let fast = prominences(&values);
+            assert_eq!(fast.len(), values.len());
+            for (i, &v) in values.iter().enumerate() {
+                if v.is_nan() {
+                    assert!(fast[i].is_nan(), "case {case} bin {i}");
+                    continue;
+                }
+                let slow = prominence_by_scan(&values, i);
+                assert!(
+                    fast[i] == slow || (fast[i].is_nan() && slow.is_nan()),
+                    "case {case} bin {i}: {} vs {slow} in {values:?}",
+                    fast[i]
+                );
+            }
+        }
+    }
+
+    /// BL-1: a comb of peaks rising with frequency made every peak's scan
+    /// run back to the start of the spectrum. 131,072 peaks over 524,289
+    /// bins took minutes; the stack takes milliseconds.
+    #[test]
+    fn comb_spectrum_peaks_take_linear_time() {
+        let bins = (1usize << 19) + 1;
+        let amplitude: Vec<f64> = (0..bins)
+            .map(|k| {
+                if k >= 8 && k % 4 == 0 {
+                    1.0 + k as f64 / bins as f64
+                } else {
+                    1e-3
+                }
+            })
+            .collect();
+        let spectrum = Spectrum {
+            sample_rate: 1e6,
+            window_size: (bins - 1) * 2,
+            segments: 1,
+            psd: amplitude.clone(),
+            amplitude,
+        };
+        let started = std::time::Instant::now();
+        let peaks = top_peaks(&spectrum, 5.0, 3);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "top_peaks took {elapsed:?} on a {bins} bin comb"
+        );
+        let found: Vec<usize> = peaks.iter().map(|p| p.bin).collect();
+        // The edge bins are never local maxima: the last comb peak inside.
+        let last = (bins - 2) / 4 * 4;
+        assert_eq!(found, [last, last - 4, last - 8]);
     }
 
     #[test]

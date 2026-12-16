@@ -17,12 +17,13 @@ use binlog_core::{FieldType, FormatDef, Reader, Record};
 use serde::Serialize;
 
 use crate::common::{
-    round_to, FileInfo, ParseInfo, TimeField, TimeRange, ToolInfo, Verdict, SCHEMA_VERSION,
+    round_to, sanitize_text, FileInfo, ParseInfo, TimeField, TimeRange, ToolInfo, Verdict,
+    SCHEMA_VERSION,
 };
 use crate::names::Vehicle;
 
 use battery::{BatteryProfile, BatteryReport, BatterySeries};
-use ekf::{EkfCores, EkfFamily, EkfReport, EkfSample};
+use ekf::{EkfFamily, EkfReport, EkfSample, SampleBlocks};
 use vibration::{AccelSeries, VibeAcc, VibrationReport};
 
 /// Options of the health command.
@@ -261,8 +262,8 @@ struct Collected {
     firmware: Option<String>,
     vibe: BTreeMap<u8, VibeAcc>,
     accel: BTreeMap<(&'static str, u8), AccelSeries>,
-    xkf: EkfCores,
-    nkf: EkfCores,
+    xkf: BTreeMap<u8, SampleBlocks>,
+    nkf: BTreeMap<u8, SampleBlocks>,
     bat: BatterySeries,
     curr: BatterySeries,
     triage: triage::Collector,
@@ -405,7 +406,7 @@ pub fn analyze(data: &[u8], path: &str, options: &HealthOptions) -> HealthReport
     } else {
         (None, &collected.xkf)
     };
-    let ekf = ekf::analyze(family, cores);
+    let ekf = ekf::analyze_collected(family, cores);
     let (series, source) = if collected.bat.is_empty() {
         (&collected.curr, "CURR")
     } else {
@@ -453,13 +454,16 @@ fn opt(value: Option<f64>, digits: usize, unit: &str) -> String {
     }
 }
 
-/// Renders the report as plain text for a terminal.
+/// Renders the report as plain text for a terminal. Text that comes from
+/// the log (the firmware banner) and the path are passed through
+/// [`sanitize_text`], so control characters in them cannot drive the
+/// terminal or forge a verdict line.
 pub fn render_text(report: &HealthReport) -> String {
     let mut out = String::new();
     let label = |v: Verdict| v.label().to_uppercase();
-    let _ = writeln!(out, "File:      {}", report.file.path);
+    let _ = writeln!(out, "File:      {}", sanitize_text(&report.file.path));
     if let Some(firmware) = &report.flight.firmware {
-        let _ = writeln!(out, "Firmware:  {firmware}");
+        let _ = writeln!(out, "Firmware:  {}", sanitize_text(firmware));
     }
     let _ = writeln!(
         out,

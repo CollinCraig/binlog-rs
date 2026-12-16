@@ -537,8 +537,8 @@ always holds.
 records each, in log order. A real flight logs tens to hundreds; a crafted
 log can repeat 5-byte `ERR` records millions of times, and listing all of
 them would take memory many times the file size. Records past the limit
-are counted in `unlisted`. `diff` compares error, mode and event counts
-over the listed records and adds a note when a log went past the limit.
+are counted in `unlisted`. `diff` does not use these lists: it counts every
+`MODE`, `ERR` and `EV` record of both logs (see [diff](#diff-1)).
 
 ### health
 
@@ -779,6 +779,13 @@ Notes for consumers:
 * `diff` compares the core subsystems (`vibration`, `ekf`, `battery`). The
   `triage` checks and the `combined` verdict of `health` are not part of the
   comparison.
+* `errors`, `modes` and `events` count every record of both logs, not just
+  the first 10,000 that `summary` lists, so a new `CRASH` after any number
+  of other errors is a regression. ArduPilot logs these ids as `uint8_t`,
+  and every id in that range is counted by itself. Out-of-range ids, which
+  only a crafted log has, are counted by themselves up to 10,000 distinct
+  ones per kind; records of further ones are pooled, with a note, and more
+  pooled errors (code not 0) in the candidate count as a regression.
 * `change` is `same`, `better`, `worse`, `data_lost` or `data_gained`.
 * Parameter values are the last value logged for each name.
 
@@ -957,10 +964,15 @@ parser's bounds checks:
   is unchanged; the serializer already escapes these.
 * CSV export guards text cells against spreadsheet formulas (see
   [export](#export)).
-* The spectrum's peak search is linear in the number of bins and the FFT
-  window is capped at 65,536 points, so a crafted spectrum cannot make
-  `health` or `diff` run for minutes.
-* Event lists in reports are capped at 10,000 entries per kind, and EKF
+* The spectrum's peak search computes every bin's prominence in one O(n)
+  pass (a monotonic stack instead of a scan outwards from each peak), then
+  sorts the peaks that pass the prominence floor by height, O(p log p) for
+  p peaks (at most n/2). The FFT window is capped at 65,536 points, so a
+  crafted spectrum cannot make `health` or `diff` run for minutes.
+* Event lists in reports are capped at 10,000 entries per kind. `diff`
+  still counts every `MODE`, `ERR` and `EV` record, by id: at most the 256
+  ids ArduPilot can log per kind (65,536 `ERR` subsystem and code pairs)
+  plus 10,000 out-of-range ones, whatever the size of the log. EKF
   samples are collected in fixed-size blocks, so memory stays bounded by the
   series `health` needs. A crafted log of millions of 7-byte `XKF4` records
   still costs about 15 times its size (80 bytes of exact state per sample);

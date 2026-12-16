@@ -14,6 +14,9 @@
 //! * an error (`ERR` record with a non-zero code) that occurs more often in
 //!   the candidate than in the baseline.
 //!
+//! Error, mode and event counts cover every record of both logs, not just
+//! the entries `summary` lists (see [`summary::EventCounts`]).
+//!
 //! Everything else (parameters, modes, events, neutral metrics such as the
 //! flight duration) is reported but never counts as a regression. The
 //! report holds no clock time and no map with random order, so the same two
@@ -30,8 +33,8 @@ use crate::common::{
 };
 use crate::health::vibration::PeakReport;
 use crate::health::{self, HealthOptions, HealthReport, Verdicts};
-use crate::names::{error_code_name, error_subsystem_name, event_name};
-use crate::summary::{self, Scan, SummaryReport};
+use crate::names::{error_code_name, error_subsystem_name, event_name, Vehicle};
+use crate::summary::{self, EventCounts, Scan, Tally};
 
 /// Relative change a metric may show between two flights before it counts,
 /// in percent. Two flights of the same airframe never repeat exactly.
@@ -335,8 +338,9 @@ impl DiffReport {
 /// The analyses of one log.
 #[derive(Debug, Clone)]
 struct Side {
-    summary: SummaryReport,
     parameters: BTreeMap<String, f64>,
+    counts: EventCounts,
+    vehicle: Option<Vehicle>,
     health: HealthReport,
 }
 
@@ -351,10 +355,18 @@ fn analyze_side(data: &[u8], path: &str, options: &HealthOptions) -> Side {
             .unwrap_or_else(|_| health::analyze(data, path, options));
         (scan, health)
     });
-    let Scan { report, parameters } = scan;
-    Side {
-        summary: report,
+    // The report itself is not needed: its lists stop at
+    // MAX_LISTED_EVENTS, and `counts` covers every record.
+    let Scan {
         parameters,
+        counts,
+        vehicle,
+        ..
+    } = scan;
+    Side {
+        parameters,
+        counts,
+        vehicle,
         health,
     }
 }
@@ -621,16 +633,13 @@ fn fft_peaks(baseline: &Side, candidate: &Side) -> Vec<PeakDiff> {
 }
 
 /// Counts of both sides by key, in key order.
-fn counts<K: Ord + Copy>(
-    baseline: impl Iterator<Item = K>,
-    candidate: impl Iterator<Item = K>,
-) -> BTreeMap<K, (u64, u64)> {
+fn counts<K: Ord + Copy>(baseline: &Tally<K>, candidate: &Tally<K>) -> BTreeMap<K, (u64, u64)> {
     let mut out: BTreeMap<K, (u64, u64)> = BTreeMap::new();
-    for key in baseline {
-        out.entry(key).or_default().0 += 1;
+    for (key, count) in baseline.iter() {
+        out.entry(key).or_default().0 = count;
     }
-    for key in candidate {
-        out.entry(key).or_default().1 += 1;
+    for (key, count) in candidate.iter() {
+        out.entry(key).or_default().1 = count;
     }
     out
 }
@@ -813,23 +822,19 @@ fn build(b: &Side, c: &Side, tolerance_pct: f64) -> DiffReport {
         }
     }
 
-    let error_key = |s: &SummaryReport| -> Vec<(u64, u64)> {
-        s.errors.iter().map(|e| (e.subsystem, e.code)).collect()
-    };
-    let errors: Vec<ErrorDiff> = counts(
-        error_key(&b.summary).into_iter(),
-        error_key(&c.summary).into_iter(),
-    )
-    .into_iter()
-    .map(|((subsystem, code), (baseline, candidate))| ErrorDiff {
-        subsystem,
-        subsystem_name: error_subsystem_name(subsystem),
-        code,
-        code_name: error_code_name(subsystem, code),
-        baseline,
-        candidate,
-    })
-    .collect();
+    // Complete counts over every ERR record, not the capped list: a new
+    // CRASH after 10,000 resolved errors is still a regression.
+    let errors: Vec<ErrorDiff> = counts(&b.counts.errors, &c.counts.errors)
+        .into_iter()
+        .map(|((subsystem, code), (baseline, candidate))| ErrorDiff {
+            subsystem,
+            subsystem_name: error_subsystem_name(subsystem),
+            code,
+            code_name: error_code_name(subsystem, code),
+            baseline,
+            candidate,
+        })
+        .collect();
     for e in &errors {
         if e.code != 0 && e.candidate > e.baseline {
             let subsystem = e.subsystem_name.unwrap_or("subsystem");
@@ -840,40 +845,46 @@ fn build(b: &Side, c: &Side, tolerance_pct: f64) -> DiffReport {
             ));
         }
     }
+    // Errors a crafted log logged under more wide (non-ArduPilot) keys than
+    // are counted one by one. They cannot be told apart, so more of them
+    // in the candidate counts as one regression rather than none.
+    let (bp, cp) = (b.counts.pooled_faults, c.counts.pooled_faults);
+    if cp > bp {
+        regressions.push(format!(
+            "errors pooled past {MAX_LISTED_EVENTS} distinct out-of-range subsystem and code \
+             pairs: {bp} -> {cp} occurrences"
+        ));
+    }
 
-    // Mode names depend on the vehicle; use the candidate's, else the
-    // baseline's. Two different vehicles are flagged below.
-    let mode_names: BTreeMap<u64, &'static str> = b
-        .summary
-        .mode_transitions
-        .iter()
-        .chain(&c.summary.mode_transitions)
-        .filter_map(|m| Some((m.mode, m.name?)))
+    // Mode names depend on the vehicle. Each side names the modes it
+    // logged; the candidate's name wins, else the baseline's. Two different
+    // vehicles are flagged below.
+    let mode_name = |mode: u64| {
+        let name = |side: &Side| {
+            (side.counts.modes.get(&mode) > 0)
+                .then(|| side.vehicle?.mode_name(mode))
+                .flatten()
+        };
+        name(c).or_else(|| name(b))
+    };
+    let modes: Vec<CountDiff> = counts(&b.counts.modes, &c.counts.modes)
+        .into_iter()
+        .map(|(id, (baseline, candidate))| CountDiff {
+            id,
+            name: mode_name(id),
+            baseline,
+            candidate,
+        })
         .collect();
-    let modes: Vec<CountDiff> = counts(
-        b.summary.mode_transitions.iter().map(|m| m.mode),
-        c.summary.mode_transitions.iter().map(|m| m.mode),
-    )
-    .into_iter()
-    .map(|(id, (baseline, candidate))| CountDiff {
-        id,
-        name: mode_names.get(&id).copied(),
-        baseline,
-        candidate,
-    })
-    .collect();
-    let events: Vec<CountDiff> = counts(
-        b.summary.events.iter().map(|e| e.id),
-        c.summary.events.iter().map(|e| e.id),
-    )
-    .into_iter()
-    .map(|(id, (baseline, candidate))| CountDiff {
-        id,
-        name: event_name(id),
-        baseline,
-        candidate,
-    })
-    .collect();
+    let events: Vec<CountDiff> = counts(&b.counts.events, &c.counts.events)
+        .into_iter()
+        .map(|(id, (baseline, candidate))| CountDiff {
+            id,
+            name: event_name(id),
+            baseline,
+            candidate,
+        })
+        .collect();
 
     let parameters = parameters(&b.parameters, &c.parameters);
     if !parameters.comparable {
@@ -903,10 +914,13 @@ fn build(b: &Side, c: &Side, tolerance_pct: f64) -> DiffReport {
                 "the {role} log is {status}: its figures cover what could be read"
             ));
         }
-        if !side.summary.unlisted.is_empty() {
+        let counts = &side.counts;
+        let pooled = counts.errors.pooled() + counts.modes.pooled() + counts.events.pooled();
+        if pooled > 0 {
             notes.push(format!(
-                "the {role} log has more than {MAX_LISTED_EVENTS} MODE, ERR or EV records of \
-                 one kind: its error, mode and event counts cover the first {MAX_LISTED_EVENTS}"
+                "the {role} log has more than {MAX_LISTED_EVENTS} distinct out-of-range MODE, \
+                 ERR or EV ids of one kind: {pooled} records with further such ids are counted \
+                 together, not by id"
             ));
         }
     }

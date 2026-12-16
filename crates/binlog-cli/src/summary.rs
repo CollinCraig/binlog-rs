@@ -81,6 +81,100 @@ fn keep<T>(list: &mut Vec<T>, unlisted: &mut u64, item: T) {
     }
 }
 
+/// How often each key occurs over the whole log, whatever the capped lists
+/// of a [`SummaryReport`] hold.
+///
+/// ArduPilot writes `ERR.Subsys`, `ERR.ECode`, `MODE.ModeNum` and `EV.Id`
+/// as `uint8_t`, so a real log has at most 256 keys per kind (65,536
+/// subsystem and code pairs), and every one of those is counted exactly.
+/// A crafted log can declare the fields wider and log a different value in
+/// every record; such *wide* keys get a count of their own only until
+/// [`MAX_LISTED_EVENTS`] of them are known, and the records of any further
+/// wide key are pooled. Memory stays bounded whatever the log holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tally<K> {
+    counts: BTreeMap<K, u64>,
+    wide_keys: usize,
+    pooled: u64,
+}
+
+impl<K> Default for Tally<K> {
+    fn default() -> Self {
+        Self {
+            counts: BTreeMap::new(),
+            wide_keys: 0,
+            pooled: 0,
+        }
+    }
+}
+
+impl<K: Ord + Copy> Tally<K> {
+    /// Counts one record. `narrow` says the key fits the field width
+    /// ArduPilot uses. Returns false if the record went to the pool.
+    fn add(&mut self, key: K, narrow: bool) -> bool {
+        if let Some(count) = self.counts.get_mut(&key) {
+            *count += 1;
+            return true;
+        }
+        if !narrow {
+            if self.wide_keys >= MAX_LISTED_EVENTS {
+                self.pooled += 1;
+                return false;
+            }
+            self.wide_keys += 1;
+        }
+        self.counts.insert(key, 1);
+        true
+    }
+
+    /// Every counted key with its count, in key order.
+    pub fn iter(&self) -> impl Iterator<Item = (K, u64)> + '_ {
+        self.counts.iter().map(|(&key, &count)| (key, count))
+    }
+
+    /// Records of `key`; 0 if it never occurs (or was pooled).
+    pub fn get(&self, key: &K) -> u64 {
+        self.counts.get(key).copied().unwrap_or(0)
+    }
+
+    /// Records of wide keys that arrived after [`MAX_LISTED_EVENTS`] wide
+    /// keys were known. Always 0 for a real ArduPilot log.
+    pub fn pooled(&self) -> u64 {
+        self.pooled
+    }
+
+    /// Number of distinct keys with a count of their own.
+    pub fn len(&self) -> usize {
+        self.counts.len()
+    }
+
+    /// True if nothing was counted.
+    pub fn is_empty(&self) -> bool {
+        self.counts.is_empty() && self.pooled == 0
+    }
+}
+
+/// Complete counts of the `MODE`, `ERR` and `EV` records of a log. `diff`
+/// compares these rather than the capped lists, so a record past
+/// [`MAX_LISTED_EVENTS`] still counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventCounts {
+    /// `ERR` records by (subsystem, code).
+    pub errors: Tally<(u64, u64)>,
+    /// Pooled `ERR` records (see [`Tally::pooled`]) whose code is not 0,
+    /// that is, not "resolved".
+    pub pooled_faults: u64,
+    /// `MODE` records by mode number.
+    pub modes: Tally<u64>,
+    /// `EV` records by event id.
+    pub events: Tally<u64>,
+}
+
+/// True if a value fits the `uint8_t` field ArduPilot logs it in.
+fn fits_u8(value: u64) -> bool {
+    value <= u64::from(u8::MAX)
+}
+
 /// Record count of one message name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MessageCount {
@@ -233,6 +327,11 @@ pub struct Scan {
     /// The last logged value of every parameter, by name. A parameter
     /// whose `PARM` records carry no readable value maps to NaN.
     pub parameters: BTreeMap<String, f64>,
+    /// Complete `MODE`, `ERR` and `EV` counts, including the records past
+    /// the limit of the report's lists.
+    pub counts: EventCounts,
+    /// Vehicle type from the firmware banner, which names mode numbers.
+    pub vehicle: Option<Vehicle>,
 }
 
 /// Reads a log image and builds its summary.
@@ -249,6 +348,7 @@ pub fn scan(data: &[u8], path: &str) -> Scan {
     let mut errors: Vec<(Option<u64>, u64, u64)> = Vec::new();
     let mut events: Vec<(Option<u64>, u64)> = Vec::new();
     let mut unlisted = UnlistedCounts::default();
+    let mut counts = EventCounts::default();
     let mut parm_total = 0u64;
     let mut parms: HashMap<&[u8], f64> = HashMap::new();
     let mut firmware: Option<String> = None;
@@ -277,6 +377,7 @@ pub fn scan(data: &[u8], path: &str) -> Scan {
             Kind::Other => {}
             Kind::Mode { mode, reason } => {
                 if let Some(number) = record.u64(mode) {
+                    counts.modes.add(number, fits_u8(number));
                     let reason = reason.and_then(|r| record.u64(r));
                     keep(
                         &mut modes,
@@ -287,11 +388,16 @@ pub fn scan(data: &[u8], path: &str) -> Scan {
             }
             Kind::Err { subsystem, code } => {
                 if let (Some(subsystem), Some(code)) = (record.u64(subsystem), record.u64(code)) {
+                    let narrow = fits_u8(subsystem) && fits_u8(code);
+                    if !counts.errors.add((subsystem, code), narrow) && code != 0 {
+                        counts.pooled_faults += 1;
+                    }
                     keep(&mut errors, &mut unlisted.errors, (stamp, subsystem, code));
                 }
             }
             Kind::Ev { id } => {
                 if let Some(id) = record.u64(id) {
+                    counts.events.add(id, fits_u8(id));
                     keep(&mut events, &mut unlisted.events, (stamp, id));
                 }
             }
@@ -399,7 +505,12 @@ pub fn scan(data: &[u8], path: &str) -> Scan {
             unique,
         },
     };
-    Scan { report, parameters }
+    Scan {
+        report,
+        parameters,
+        counts,
+        vehicle,
+    }
 }
 
 /// One word for the state of a log: `clean`, `truncated` (only an
@@ -790,6 +901,64 @@ mod tests {
         assert_eq!(values, [("A", 3.0), ("B", 4.0), ("C", 2.0)]);
         assert_eq!(scan.report.parameters.unique, 3);
         assert_eq!(scan.report.parameters.total, 5);
+    }
+
+    #[test]
+    fn tally_counts_narrow_keys_exactly_and_pools_wide_ones() {
+        let mut tally = Tally::<u64>::default();
+        assert!(tally.is_empty());
+        let wide = |i: usize| 1_000 + i as u64;
+        for i in 0..MAX_LISTED_EVENTS {
+            assert!(tally.add(wide(i), false));
+        }
+        // A new wide key past the limit is pooled; a known one still counts.
+        assert!(!tally.add(wide(MAX_LISTED_EVENTS), false));
+        assert!(tally.add(wide(0), false));
+        assert_eq!(tally.get(&wide(0)), 2);
+        assert_eq!(tally.get(&wide(MAX_LISTED_EVENTS)), 0);
+        assert_eq!(tally.pooled(), 1);
+        // Narrow keys always get a count of their own, however many wide
+        // keys came first.
+        for key in 0..=255u64 {
+            assert!(tally.add(key, true));
+            assert!(tally.add(key, true));
+        }
+        assert_eq!(tally.get(&255), 2);
+        assert_eq!(tally.len(), MAX_LISTED_EVENTS + 256);
+        assert_eq!(tally.pooled(), 1);
+        let total: u64 = tally.iter().map(|(_, count)| count).sum();
+        assert_eq!(total + tally.pooled(), MAX_LISTED_EVENTS as u64 + 2 + 512);
+    }
+
+    #[test]
+    fn scan_counts_every_record_past_the_list_limit() {
+        let mut log = LogBuilder::new();
+        log.add_format(11, "MODE", "QBB", "TimeUS,ModeNum,Rsn")
+            .unwrap();
+        log.add_format(12, "ERR", "QBB", "TimeUS,Subsys,ECode")
+            .unwrap();
+        log.add_format(13, "EV", "QB", "TimeUS,Id").unwrap();
+        let n = MAX_LISTED_EVENTS as u64 + 2;
+        for i in 0..n {
+            let t = Val::UInt(i);
+            log.add_record(11, &[t, Val::UInt(i % 2), Val::UInt(1)])
+                .unwrap();
+            log.add_record(12, &[t, Val::UInt(5), Val::UInt(0)])
+                .unwrap();
+            log.add_record(13, &[t, Val::UInt(10)]).unwrap();
+        }
+        log.add_record(12, &[Val::UInt(n), Val::UInt(12), Val::UInt(1)])
+            .unwrap();
+        let scan = scan(&log.finish(), "many.bin");
+        let report = &scan.report;
+        assert_eq!(report.errors.len(), MAX_LISTED_EVENTS);
+        assert_eq!(report.unlisted.errors, 3);
+        let counts = &scan.counts;
+        assert_eq!(counts.errors.get(&(5, 0)), n);
+        assert_eq!(counts.errors.get(&(12, 1)), 1);
+        assert_eq!(counts.modes.get(&0) + counts.modes.get(&1), n);
+        assert_eq!(counts.events.get(&10), n);
+        assert_eq!((counts.errors.pooled(), counts.pooled_faults), (0, 0));
     }
 
     #[test]

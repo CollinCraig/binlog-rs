@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 
+use crate::common::sanitize_text;
 use crate::diff::{self, DiffOptions, DEFAULT_TOLERANCE_PCT, MAX_TOLERANCE_PCT};
 use crate::export::{export, ExportError, ExportFormat};
 use crate::health::battery::{BatteryProfile, PROFILE_NAMES};
@@ -304,10 +305,15 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
     }
 }
 
+// Diagnostics pass paths, type names and other text taken from the command
+// line through `sanitize_text`, like the text reports: a file name can hold
+// escape sequences too.
+
 fn read_log(path: &str, stderr: &mut dyn Write) -> Option<Vec<u8>> {
     match std::fs::read(path) {
         Ok(data) => Some(data),
         Err(err) => {
+            let path = sanitize_text(path);
             let _ = writeln!(stderr, "binlog: cannot read {path}: {err}");
             None
         }
@@ -390,7 +396,8 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
     let command = match parse(args) {
         Ok(command) => command,
         Err(err) => {
-            let _ = writeln!(stderr, "binlog: {err}\n\n{USAGE}");
+            let err = err.to_string();
+            let _ = writeln!(stderr, "binlog: {}\n\n{USAGE}", sanitize_text(&err));
             return EXIT_USAGE;
         }
     };
@@ -472,7 +479,7 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
                     let _ = writeln!(
                         stderr,
                         "binlog: {} holds no DataFlash records: nothing to compare",
-                        side.file.path
+                        sanitize_text(&side.file.path)
                     );
                     return EXIT_FAILURE;
                 }
@@ -498,6 +505,7 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
             let (input, data) = match read_export_input(&file, output.is_some()) {
                 Ok(pair) => pair,
                 Err(err) => {
+                    let file = sanitize_text(&file);
                     let _ = writeln!(stderr, "binlog: cannot read {file}: {err}");
                     return EXIT_FAILURE;
                 }
@@ -519,6 +527,7 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
                         if same {
                             let _ = writeln!(stderr, "binlog: --output path points to the input file; input and output must be different files");
                         } else if let Err(err) = failure {
+                            let path = sanitize_text(path);
                             let _ = writeln!(stderr, "binlog: cannot create {path}: {err}");
                         }
                         return EXIT_FAILURE;
@@ -533,8 +542,12 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
                 Ok(outcome) => {
                     for (name, rows) in &outcome.rows {
                         if *rows == 0 {
-                            let _ =
-                                writeln!(stderr, "binlog: warning: no {name} records in {file}");
+                            let _ = writeln!(
+                                stderr,
+                                "binlog: warning: no {} records in {}",
+                                sanitize_text(name),
+                                sanitize_text(&file)
+                            );
                         }
                     }
                     if outcome.layout_mismatch_rows > 0 {
@@ -549,8 +562,9 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
                     if let Some(path) = &output {
                         let _ = writeln!(
                             stderr,
-                            "binlog: wrote {} records to {path}",
-                            outcome.total_rows()
+                            "binlog: wrote {} records to {}",
+                            outcome.total_rows(),
+                            sanitize_text(path)
                         );
                     }
                     EXIT_OK

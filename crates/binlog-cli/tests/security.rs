@@ -217,14 +217,144 @@ fn bl2_event_lists_are_bounded_and_grading_sees_every_event() {
     assert!(health["triage"].get("events_unlisted").is_none());
     assert_eq!(health["triage"]["timeline"], "fail");
 
-    // diff says when its counts cover only the listed records.
+    // diff counts every record, not just the listed ones, and has nothing
+    // to add about the limit.
     let output = binlog(&["diff", small.path(), big.path(), "--json"]);
-    let notes = json(&output)["notes"].to_string();
-    assert!(
-        notes.contains("the candidate log has more than 10000"),
-        "{notes}"
+    assert_eq!(output.status.code(), Some(3));
+    let report = json(&output);
+    assert_eq!(
+        error_rows(&report),
+        [(3, 4, 0, warnings), (12, 1, 1, 1)],
+        "{}",
+        report["errors"]
     );
-    assert!(!notes.contains("the baseline log has more than"), "{notes}");
+    assert_eq!(report["events"][0]["id"], 10);
+    assert_eq!(report["events"][0]["baseline"], 0);
+    assert_eq!(report["events"][0]["candidate"], MAX_LISTED_EVENTS + 3);
+    let notes = report["notes"].to_string();
+    assert!(!notes.contains("more than"), "{notes}");
+}
+
+/// `diff`'s `errors` rows as (subsystem, code, baseline, candidate).
+fn error_rows(report: &Value) -> Vec<(u64, u64, u64, u64)> {
+    report["errors"]
+        .as_array()
+        .expect("errors is an array")
+        .iter()
+        .map(|e| {
+            let n = |key: &str| e[key].as_u64().expect("count");
+            (n("subsystem"), n("code"), n("baseline"), n("candidate"))
+        })
+        .collect()
+}
+
+/// A log with a firmware banner and these `ERR` records, in order. `ERR` is
+/// declared `QBB` as ArduPilot writes it, or `QII` (wider than ArduPilot
+/// ever writes) if `wide`.
+fn error_log(errors: impl IntoIterator<Item = (u64, u64)>, wide: bool) -> Vec<u8> {
+    let mut log = LogBuilder::new();
+    add_banner(&mut log, "ArduCopter V4.6.0 (abcdef12)");
+    let layout = if wide { "QII" } else { "QBB" };
+    log.add_format(1, "ERR", layout, "TimeUS,Subsys,ECode")
+        .unwrap();
+    for (i, (subsystem, code)) in errors.into_iter().enumerate() {
+        let row = [
+            Val::UInt(1_000 + i as u64),
+            Val::UInt(subsystem),
+            Val::UInt(code),
+        ];
+        log.add_record(1, &row).unwrap();
+    }
+    log.finish()
+}
+
+const CRASH_LINE: &str = "error CRASH_CHECK (12) code 1 CRASH: 0 -> 1 occurrences";
+
+/// Blind review of BL-2 (P1): `diff` counted errors from `summary`'s list,
+/// which stops at [`MAX_LISTED_EVENTS`]. With 10,000 resolved errors before
+/// it, a new CRASH fell past the list and `diff` printed PASS and exited 0;
+/// with 9,999 it was found. The counts now cover every record.
+#[test]
+fn diff_finds_a_new_crash_after_10000_resolved_errors() {
+    // FAILSAFE_BATT, FAILSAFE_RESOLVED: code 0 never regresses itself.
+    let resolved = (5u64, 0u64);
+    let crash = (12u64, 1u64);
+    assert_eq!(MAX_LISTED_EVENTS, 10_000);
+    for preceding in [
+        MAX_LISTED_EVENTS - 1,
+        MAX_LISTED_EVENTS,
+        MAX_LISTED_EVENTS + 1,
+    ] {
+        let resolved = std::iter::repeat_n(resolved, preceding);
+        let baseline = TempFile::new("crash-base.bin", &error_log(resolved.clone(), false));
+        let candidate = TempFile::new("crash-cand.bin", &error_log(resolved.chain([crash]), false));
+
+        let output = binlog(&["diff", baseline.path(), candidate.path(), "--json"]);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{preceding} resolved errors before the CRASH"
+        );
+        let report = json(&output);
+        assert_eq!(report["result"], "regression", "{preceding}");
+        assert_eq!(
+            report["regressions"],
+            serde_json::json!([CRASH_LINE]),
+            "{preceding}"
+        );
+        let n = preceding as u64;
+        assert_eq!(error_rows(&report), [(5, 0, n, n), (12, 1, 0, 1)]);
+        let notes = report["notes"].to_string();
+        assert!(!notes.contains("more than"), "{notes}");
+
+        let output = binlog(&["diff", baseline.path(), candidate.path()]);
+        assert_eq!(output.status.code(), Some(3), "{preceding}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Result:    REGRESSION (1 found"), "{text}");
+        assert!(text.contains(&format!("  ! {CRASH_LINE}")), "{text}");
+        // The Errors table row, not just the regression line.
+        assert!(
+            text.contains("\n  CRASH_CHECK (12) code 1 CRASH: 0 -> 1\n"),
+            "{text}"
+        );
+    }
+}
+
+/// The complete counts on a crafted log that declares `ERR` wider than
+/// ArduPilot does and logs a new pair in every record: memory stays bounded
+/// (pairs past [`MAX_LISTED_EVENTS`] out-of-range ones are pooled), a real
+/// CRASH after them is still counted by itself, and more pooled faults in
+/// the candidate are a regression rather than nothing.
+#[test]
+fn diff_out_of_range_error_ids_are_bounded_and_cannot_hide_a_crash() {
+    let faults = MAX_LISTED_EVENTS as u64 + 5;
+    let errors = (0..faults)
+        .map(|i| (1_000 + i, 7))
+        // Pooled too, but code 0 ("resolved") never regresses.
+        .chain((0..3).map(|i| (900_000 + i, 0)))
+        .chain([(12, 1)]);
+    let baseline = TempFile::new("wide-base.bin", &error_log([], true));
+    let candidate = TempFile::new("wide-cand.bin", &error_log(errors, true));
+
+    let output = binlog(&["diff", baseline.path(), candidate.path(), "--json"]);
+    assert_eq!(output.status.code(), Some(3));
+    let report = json(&output);
+    let regressions = report["regressions"].as_array().unwrap();
+    assert!(regressions.contains(&Value::from(CRASH_LINE)));
+    assert!(regressions.contains(&Value::from(
+        "errors pooled past 10000 distinct out-of-range subsystem and code pairs: \
+         0 -> 5 occurrences"
+    )));
+    // The first 10,000 wide pairs, then the CRASH: nothing else is kept.
+    let rows = error_rows(&report);
+    assert_eq!(rows.len(), MAX_LISTED_EVENTS + 1);
+    assert!(rows.contains(&(12, 1, 0, 1)));
+    assert!(rows.contains(&(1_000, 7, 0, 1)));
+    assert!(!rows.contains(&(1_000 + faults - 1, 7, 0, 1)));
+    assert!(report["notes"].as_array().unwrap().contains(&Value::from(
+        "the candidate log has more than 10000 distinct out-of-range MODE, ERR or EV \
+             ids of one kind: 8 records with further such ids are counted together, not by id"
+    )));
 }
 
 /// BL-2: millions of 7 byte `XKF4` records. Each became an 80 byte
@@ -388,6 +518,53 @@ fn bl4_log_text_cannot_drive_the_terminal() {
     assert_eq!(
         report["parameters"]["changed"][0]["name"],
         "A\x1b[2J\x1b[31mB"
+    );
+}
+
+/// Diagnostics on stderr escape paths and names from the command line like
+/// the reports do: a file name can hold an escape sequence too.
+#[test]
+fn bl4_diagnostics_escape_paths() {
+    let missing = "no-such-\x1b]0;X\x07\x1b[31mlog.bin";
+    let safe = "no-such-\\x1b]0;X\\x07\\x1b[31mlog.bin";
+    for args in [
+        vec!["summary", missing],
+        vec!["health", missing],
+        vec!["export", missing, "--type", "MSG", "--format", "jsonl"],
+    ] {
+        let output = binlog(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !stderr.contains('\x1b') && !stderr.contains('\x07'),
+            "{stderr:?}"
+        );
+        assert!(
+            stderr.starts_with(&format!("binlog: cannot read {safe}: ")),
+            "{stderr:?}"
+        );
+    }
+    // A file without records is named in the diff diagnostic. Windows
+    // refuses control characters in file names, so only elsewhere.
+    if cfg!(unix) {
+        let empty = TempFile::new("empty-\x1b[2J.bin", b"not a log");
+        let output = binlog(&["diff", empty.path(), empty.path()]);
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stderr.contains('\x1b'), "{stderr:?}");
+        assert!(
+            stderr.contains("empty-\\x1b[2J.bin holds no DataFlash records"),
+            "{stderr:?}"
+        );
+    }
+    // So is a usage error that quotes an argument.
+    let output = binlog(&["summary", "a.bin", "--bogus\x1b[2J"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let first = stderr.lines().next().unwrap_or_default();
+    assert!(
+        !first.contains('\x1b') && first.contains("\\x1b[2J"),
+        "{stderr:?}"
     );
 }
 

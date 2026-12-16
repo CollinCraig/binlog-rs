@@ -17,8 +17,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// timeline. A real flight logs tens to hundreds of these. A crafted log
 /// can declare them as five byte records and repeat them millions of
 /// times, and listing every one would take memory many times the size of
-/// the file. Records past the limit are still counted, and the health
-/// timeline still grades them.
+/// the file. Records past the limit are still counted, the health timeline
+/// still grades them, and `diff` compares complete counts by id
+/// (`summary::EventCounts`), never the lists.
 pub const MAX_LISTED_EVENTS: usize = 10_000;
 
 /// Outcome of a health check. The order is by severity, so the worst of

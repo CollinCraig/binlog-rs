@@ -11,10 +11,14 @@ What it does:
    `binlog health` on the hover and `binlog diff` of the hover against the
    GPS dropout flight. The text in the image is that output, with a marked
    `[...]` where lines are left out to fit.
-2. Reads the benchmark results in `benchmarks/pymavlink-100mb.json`
-   (written by `benchmarks/compare_pymavlink.py`) for the throughput bars.
+2. Cuts a copy of the hover log in the middle of a record (into
+   `target/preview/`) and runs `binlog summary` on it, to show how a
+   truncated log is reported. Its parse lines are broken after each comma
+   to fit the narrow panel; the words are as printed.
 3. Writes an HTML page to `target/preview/preview.html` and screenshots it
    with headless Microsoft Edge or Google Chrome at device scale 2.
+   Benchmark numbers are kept out of the image on purpose; they live in
+   docs/BENCHMARKS.md with their method.
 4. If Pillow is installed, reduces the PNG to a 256-colour palette so the
    file stays small. Without Pillow the screenshot is kept as it is.
 
@@ -25,7 +29,6 @@ from __future__ import annotations
 
 import argparse
 import html
-import json
 import re
 import os
 import shutil
@@ -96,58 +99,8 @@ def term(lines: list[str | None]) -> str:
     return "\n".join(rows)
 
 
-def bench_rows(results: dict) -> list[dict]:
-    rows = {(r["task"], r["tool"]): r for r in results["rows"]}
-
-    def get(task_start: str, tool_start: str) -> dict:
-        for (task, tool), r in rows.items():
-            if task.startswith(task_start) and tool.startswith(tool_start):
-                return r
-        raise SystemExit(f"benchmark row {task_start!r} / {tool_start!r} not found")
-
-    return [
-        {"title": "Full log parse, in process (preloaded vs DFReader)",
-         "rs": ("binlog-core", get("Decode every field from preloaded", "binlog-core")),
-         "py": ("pymavlink DFReader", get("Open, index and iterate", "pymavlink"))},
-        {"title": "Export IMU to CSV, process to process",
-         "rs": ("binlog export", get("Export IMU to CSV (process)", "binlog")),
-         "py": ("mavlogdump", get("Export IMU to CSV (process)", "mavlogdump"))},
-    ]
-
-
-def rate(mb_per_s: float) -> str:
-    return f"{mb_per_s:,.0f}" if mb_per_s >= 100 else f"{mb_per_s:.1f}"
-
-
-def bars(groups: list[dict]) -> str:
-    top = max(r["mb_per_s"] for g in groups for _, r in (g["rs"], g["py"]))
-    out = []
-    for g in groups:
-        rs_name, rs = g["rs"]
-        py_name, py = g["py"]
-        speedup = py["median_s"] / rs["median_s"]
-        out.append(f'<div class="group"><div class="gtitle">{html.escape(g["title"])}</div>')
-        for name, r, color in ((rs_name, rs, BLUE), (py_name, py, ORANGE)):
-            pct = max(r["mb_per_s"] / top * 100, 0.6)
-            out.append(
-                f'<div class="bar"><div class="lab"><span class="name">{html.escape(name)}'
-                f'</span><span class="val">{rate(r["mb_per_s"])} MB/s'
-                f'<span>{r["median_s"] * 1e3:,.0f} ms</span></span></div>'
-                f'<div class="track"><div class="fill" style="width:{pct:.2f}%;'
-                f'background:{color}"></div></div></div>')
-        out.append(f'<div class="speed">{speedup:,.0f}x faster (median of 5 runs)</div></div>')
-    return "\n".join(out)
-
-
-def page(health: list[str | None], diff: list[str | None], results: dict) -> str:
-    env = results["environment"]
-    log = results["log"]
-    mb = log["bytes"] / 1e6
-    foot = (f'{mb:.1f} MB log built from examples/logs/sitl_hover.bin, '
-            f'{results["records"]:,} records. {env["cpu"]}, {env["os"].split("-")[0]} '
-            f'{env["os"].split("-")[1]}, {env["rustc"].split(" (")[0]}, '
-            f'Python {env["python"]}, pymavlink {env["pymavlink"]}. '
-            f'benchmarks/compare_pymavlink.py')
+def page(health: list[str | None], diff: list[str | None], cut: list[str | None],
+         cut_at: int, total: int) -> str:
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><style>
 * {{ box-sizing: border-box; margin: 0; }}
@@ -166,19 +119,10 @@ pre {{ font: 12.6px/1.47 "Cascadia Mono", Consolas, monospace; color: #c9c9c9;
 .row {{ display: flex; gap: 18px; margin-top: 18px; }}
 .ptitle {{ font-size: 14px; font-weight: 600; margin-bottom: 4px; }}
 .sub {{ font-size: 12px; color: {INK2}; margin-bottom: 14px; }}
-.group {{ margin-bottom: 14px; }}
-.gtitle {{ font-size: 13px; color: {INK}; margin-bottom: 8px; }}
-.bar {{ margin-bottom: 8px; }}
-.lab {{ display: flex; justify-content: space-between; margin-bottom: 4px; }}
-.name {{ font-size: 12.5px; color: {INK2}; }}
-.track {{ height: 12px; border-left: 1px solid {AXIS}; }}
-.fill {{ height: 12px; border-radius: 0 4px 4px 0; }}
-.val {{ font: 12.5px "Cascadia Mono", Consolas, monospace; color: {INK}; }}
-.val span {{ color: {INK2}; margin-left: 8px; }}
-.speed {{ font-size: 12.5px; color: {INK}; margin-top: 2px; font-weight: 600; }}
-.legend {{ display: flex; gap: 18px; font-size: 12px; color: {INK2}; margin-bottom: 12px; }}
-.legend i {{ display: inline-block; width: 10px; height: 10px; border-radius: 2px;
-  margin-right: 6px; vertical-align: -1px; }}
+.wrap {{ font: 11.5px/1.5 "Cascadia Mono", Consolas, monospace; color: #c9c9c9;
+  white-space: pre-wrap; margin-bottom: 16px; }}
+.note {{ font-size: 12.5px; line-height: 1.5; color: {INK}; margin-bottom: 12px; }}
+.note b {{ font-weight: 600; }}
 .foot {{ font-size: 11px; line-height: 1.45; color: {INK2}; border-top: 1px solid {GRID};
   padding-top: 10px; }}
 </style></head><body>
@@ -195,13 +139,17 @@ pre {{ font: 12.6px/1.47 "Cascadia Mono", Consolas, monospace; color: #c9c9c9;
   <pre>{term(diff)}</pre>
  </div>
  <div class="panel" style="flex:1; display:flex; flex-direction:column">
-  <div class="ptitle">binlog-rs vs pymavlink 2.4.50</div>
-  <div class="sub">Throughput in MB/s on the same {mb:.1f} MB log, longer is faster</div>
-  <div class="legend"><span><i style="background:{BLUE}"></i>binlog-rs</span>
-   <span><i style="background:{ORANGE}"></i>pymavlink</span></div>
-  {bars(bench_rows(results))}
+  <div class="ptitle">The same log, cut mid-record</div>
+  <div class="sub">$ <b style="color:{BLUE}">binlog summary</b> on the first {cut_at:,} of {total:,} bytes</div>
+  <pre class="wrap">{term(cut)}</pre>
+  <div class="note">The cut record is counted as truncated, not guessed at.
+   Every byte is either parsed, skipped while resynchronizing, or truncated.</div>
+  <div class="note">Record counts match <b>pymavlink</b> for every message type;
+   field values were cross-checked on <b>one SITL log</b>.</div>
   <div style="flex:1"></div>
-  <div class="foot">{html.escape(foot)}</div>
+  <div class="foot">Tested on synthetic logs and two ArduCopter SITL logs.
+   Not yet tested on logs from real aircraft. Triage flags anomalies; it does
+   not prove cause or flight safety. Benchmarks: docs/BENCHMARKS.md</div>
  </div>
 </div>
 </body></html>
@@ -231,7 +179,6 @@ def browser(given: str | None) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--binlog", type=Path, default=REPO / "target" / "release" / f"binlog{EXE}")
-    ap.add_argument("--bench", type=Path, default=REPO / "benchmarks" / "pymavlink-100mb.json")
     ap.add_argument("--out", type=Path, default=REPO / "docs" / "assets" / "binlog-preview.png")
     ap.add_argument("--browser", help="path to msedge or chrome")
     args = ap.parse_args()
@@ -246,12 +193,38 @@ def main() -> int:
     # and the first EKF lines. Diff: the result and the verdict table.
     health = pick(h, [(0, find(h, "EKF:") + 7)])
     diff = pick(d, [(0, find(d, "Metrics:") - 1)])
-    results = json.loads(args.bench.read_text(encoding="utf-8"))
 
     work = REPO / "target" / "preview"
     work.mkdir(parents=True, exist_ok=True)
+    data = (REPO / HOVER).read_bytes()
+    cut_at = len(data) // 2 + 7
+    cut_path = work / "sitl_hover_cut.bin"
+    cut_path.write_bytes(data[:cut_at])
+    cut_text, _ = run(args.binlog, "summary", str(cut_path))
+    c = cut_text.splitlines()
+    # Size, records and the two parse lines; the file name is a temp path.
+    cut = pick(c, [(find(c, "Size:"), find(c, "Params:"))])
+    cut = [x for x in cut if x is not None and not x.startswith(("Firmware:", "Duration:"))]
+    # The panel is narrow: break the parse lines after each comma, words as
+    # printed, continuation lines indented.
+    narrow: list[str | None] = []
+    for line in cut:
+        if line[:1].isspace() or ":" not in line:
+            label, rest = "", line
+        else:
+            label, _, rest = line.partition(":")
+        parts = [x.strip() for x in rest.split(",")] if "," in rest else [rest.strip()]
+        head = f"{label}:" if label.strip() else ""
+        for i, part in enumerate(parts):
+            tail = "," if i < len(parts) - 1 else ""
+            if i == 0 and head:
+                narrow.append(f"{head:<9}{part}{tail}")
+            else:
+                narrow.append(f"    {part}{tail}")
+    cut = narrow
+
     page_path = work / "preview.html"
-    page_path.write_text(page(health, diff, results), encoding="utf-8")
+    page_path.write_text(page(health, diff, cut, cut_at, len(data)), encoding="utf-8")
     raw = work / "preview-raw.png"
     raw.unlink(missing_ok=True)
     subprocess.run([browser(args.browser), "--headless=new", "--disable-gpu",

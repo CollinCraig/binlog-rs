@@ -10,13 +10,15 @@ message types to CSV or JSON Lines, with exit codes made for CI. It is a
 single binary with no Python or GUI runtime, built on `binlog-core`, a
 zero-copy Rust parser with no dependencies and no unsafe code.
 
-![binlog health and binlog diff on the bundled SITL logs, and binlog-rs against pymavlink on a 100 MB log](https://raw.githubusercontent.com/CollinCraig/binlog-rs/main/docs/assets/binlog-preview.png)
+![binlog health and binlog diff on the bundled SITL logs, and binlog summary on a copy of the hover log cut mid-record](https://raw.githubusercontent.com/CollinCraig/binlog-rs/main/docs/assets/binlog-preview.png)
 
-[Quickstart](#quickstart) | [Commands](#commands) | [Benchmark](#benchmark) | [Library](#library) | [Full reference](docs/REFERENCE.md)
+[Quickstart](#quickstart) | [Commands](#commands) | [Compared with pymavlink](#compared-with-pymavlink) | [Library](#library) | [Full reference](docs/REFERENCE.md)
 
 **Status and limits:** Tests use synthetic logs and the two ArduCopter SITL
 logs in `examples/logs/`. The project has not been tested on logs from real
-aircraft yet. CI builds and tests on `aarch64-unknown-linux-gnu`, but
+aircraft yet. Field values were checked against `pymavlink` on one simulated
+log only, and that log is not in the repository, so the check can't be rerun
+from a clone. CI builds and tests on `aarch64-unknown-linux-gnu`, but
 performance has not been measured on ARM. Triage flags anomalies; it does not
 prove cause or flight safety.
 
@@ -120,27 +122,26 @@ Every option, the thresholds and sample output are in the
 [command reference](docs/REFERENCE.md#command-line) and
 [health checks](docs/REFERENCE.md#health-checks).
 
-## Benchmark
+## Compared with pymavlink
 
-On a 100.5 MB DataFlash log (2,172,429 records), median of 5 runs after one
-warm-up:
+`pymavlink` (`DFReader`) is the reference DataFlash parser, so it is what
+`binlog` is checked against:
 
-| Task | binlog-rs | pymavlink 2.4.50 | Speedup |
-|---|---|---|---|
-| Decode every record, in process (`binlog-core` preloaded buffer vs `DFReader` open + index + `recv_msg`) | `binlog-core`: 125.4 ms, 801.6 MB/s | `DFReader` `recv_msg` loop: 14,775.9 ms, 6.8 MB/s | 118x |
-| Export `IMU` to CSV (660,986 rows), process to process | `binlog export`: 461.1 ms, 218.1 MB/s | `mavlogdump.py`: 25,023.4 ms, 4.0 MB/s | 54.3x |
+* **Record counts:** `benchmarks/compare_pymavlink.py` builds a 100 MB log from
+  the bundled hover, and both parsers must count the same records for every
+  message type before anything is timed.
+* **Field values:** during v0.1.0, every field of one ArduCopter SITL log was
+  compared value by value with no mismatches. That is one log from one
+  simulator; real-aircraft logs and the four format characters that log
+  didn't use are covered only by synthetic tests.
+* **Speed:** the fair comparison is process to process (`binlog export`
+  against `mavlogdump.py`), because it includes start-up and disk reads on
+  both sides. The in-process comparison is not like for like: `binlog-core`
+  decodes from a preloaded buffer, while each `pymavlink` run opens and
+  indexes the file inside the timed loop and defers some field conversions.
 
-Machine: AMD Ryzen 9 5900X (12 cores), Windows 11 (10.0.26300), rustc
-1.100.1, Python 3.12.13. Both parsers count the same records for every
-message type. The log is the bundled SITL hover repeated to 100 MB.
-
-The in-process row is not like for like: `binlog-core` decodes every field
-from a preloaded buffer, while each `pymavlink` run opens, memory-maps and
-indexes the file inside the timed loop, and `DFReader` defers some field
-conversions until accessed. For an apples-to-apples comparison that includes
-process start-up and reading from disk on both sides, use the
-process-to-process export row (`54.3x`). Commands, the full table, peak
-memory and the method are under [Benchmarks](docs/REFERENCE.md#benchmarks).
+Timings, machine details and the full table are in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## How it is built
 
@@ -151,10 +152,12 @@ memory and the method are under [Benchmarks](docs/REFERENCE.md#benchmarks).
   workspace. `binlog-core` has zero external dependencies; the CLI crate
   (`binlog-rs`) depends on `binlog-core` plus `serde` and `serde_json` as its
   only direct external dependencies.
-* **Crash tolerant:** Truncated tails, mid-file garbage, unknown message types,
-  and malformed `FMT` records are handled by resynchronizing rather than
-  panicking (covered by recovery and randomized-input tests), with exact byte
-  accounting in `ParseStats`.
+* **Truncated and damaged logs:** A log cut mid-write loses only the cut
+  record, which is reported as truncated tail bytes rather than decoded from
+  partial data. Mid-file garbage, unknown message types and malformed `FMT`
+  records are skipped by resynchronizing rather than panicking. Every byte is
+  accounted for in `ParseStats` as parsed, skipped or truncated, and recovery
+  and property tests check that on logs cut at every byte offset.
 * **Whole file in memory:** Logs are read into memory without memory mapping,
   so peak RAM is roughly the log file size plus any series collected by
   `binlog health`. That is comfortable for tens-of-megabytes flight logs on a
@@ -216,8 +219,8 @@ Everything else lives in [docs/REFERENCE.md](docs/REFERENCE.md):
 | [JSON output](docs/REFERENCE.md#json-output) | Schemas for `summary`, `health` and `diff`, notes for consumers, calling it from Python |
 | [Architecture](docs/REFERENCE.md#architecture) | Framing, recovery counters, handling of untrusted logs |
 | [Format specifiers](docs/REFERENCE.md#format-specifiers) | All 21 format characters with widths and scaling |
-| [Verification](docs/REFERENCE.md#verification) | The test suite, eleven property tests, the v0.1.0 cross-check against `pymavlink` |
-| [Benchmarks](docs/REFERENCE.md#benchmarks) | Full tables, method, earlier v0.1.0 timings |
+| [Verification](docs/REFERENCE.md#verification) | The test suite, the property tests, the v0.1.0 cross-check against `pymavlink` |
+| [Benchmarks](docs/REFERENCE.md#benchmarks) | Full tables, method, earlier v0.1.0 timings (headline numbers in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)) |
 | [Development and releases](docs/REFERENCE.md#development) | CI checks and the release workflow |
 
 CI runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,

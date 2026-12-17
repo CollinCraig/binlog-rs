@@ -14,13 +14,8 @@ zero-copy Rust parser with no dependencies and no unsafe code.
 
 [Quickstart](#quickstart) | [Commands](#commands) | [Compared with pymavlink](#compared-with-pymavlink) | [Library](#library) | [Full reference](docs/REFERENCE.md)
 
-**Status and limits:** Tests use synthetic logs and the two ArduCopter SITL
-logs in `examples/logs/`. The project has not been tested on logs from real
-aircraft yet. Field values were checked against `pymavlink` on one simulated
-log only, and that log is not in the repository, so the check can't be rerun
-from a clone. CI builds and tests on `aarch64-unknown-linux-gnu`, but
-performance has not been measured on ARM. Triage flags anomalies; it does not
-prove cause or flight safety.
+Tested on synthetic logs and the two ArduCopter SITL logs in `examples/logs/`.
+See [Limits](#limits) for what that covers.
 
 ## Quickstart
 
@@ -205,7 +200,16 @@ Indexed accessors for hot loops and `FMTU`/`UNIT`/`MULT` metadata are in the
 * Pick `binlog-rs` when you want built-in pass/warn/fail flight health and
   triage verdicts with CI exit codes in a standalone binary (no unsafe code in
   this workspace's crates, and zero external dependencies in the parser crate).
-  Triage flags anomalies without proving cause or flight safety.
+
+## Limits
+
+- Tested on synthetic logs and the two SITL logs in `examples/logs/`, not yet
+  on logs from real aircraft.
+- Field values were checked against `pymavlink` on one simulated log that is
+  not in the repository, so that check can't be rerun from a clone.
+- CI builds and tests on `aarch64-unknown-linux-gnu`; performance has not been
+  measured on ARM yet.
+- Triage flags anomalies. It points you at where to look, not at the cause.
 
 ## Reference
 

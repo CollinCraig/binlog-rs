@@ -22,7 +22,7 @@ What it does:
 4. If Pillow is installed, reduces the PNG to a 256-colour palette so the
    file stays small. Without Pillow the screenshot is kept as it is.
 
-Nothing in the image is typed by hand except the titles and labels.
+Every line in the image is binlog output except the titles and labels.
 """
 
 from __future__ import annotations
@@ -147,9 +147,8 @@ pre {{ font: 12.6px/1.47 "Cascadia Mono", Consolas, monospace; color: #c9c9c9;
   <div class="note">Record counts match <b>pymavlink</b> for every message type;
    field values were cross-checked on <b>one SITL log</b>.</div>
   <div style="flex:1"></div>
-  <div class="foot">Tested on synthetic logs and two ArduCopter SITL logs.
-   Not yet tested on logs from real aircraft. Triage flags anomalies; it does
-   not prove cause or flight safety. Benchmarks: docs/BENCHMARKS.md</div>
+  <div class="foot">Run on the two ArduCopter SITL logs bundled in
+   examples/logs/. Benchmarks: docs/BENCHMARKS.md</div>
  </div>
 </div>
 </body></html>

@@ -1,4 +1,4 @@
-# binlog-rs
+# Rust Flight Log Parser (binlog-rs)
 
 [![CI](https://github.com/CollinCraig/binlog-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/binlog-rs/actions/workflows/ci.yml)
 [![MSRV 1.85](https://img.shields.io/badge/MSRV-1.85-blue)](https://github.com/CollinCraig/binlog-rs/blob/main/Cargo.toml)

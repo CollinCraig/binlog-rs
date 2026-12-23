@@ -103,8 +103,12 @@ section of a version as the notes of its GitHub Release.
   switches, and measured the battery sag from the wrong resting voltage. A
   flight with `BAT` or `XKF4` also hid the `CURR` or `NKF4` records of another.
   Each flight is now graded on its own and the worst is reported.
+- A damaged timestamp counted as flight time when the charge was integrated
+  from the current. Its record now gets a time between its neighbours.
 - The battery sag could pass when the log started in flight with a steady
-  current, or when one current sample was far too high.
+  current, or when some current samples were far too high. Currents that the
+  voltage contradicts, negative ones included, are now left out.
+- A single sample of high load now counts for the battery resistance.
 - The second EKF core of old firmware (`NKF9`, `XKF9`) was not read, so a
   failing primary core 1 passed. A switch to a core with no records counts
   now.

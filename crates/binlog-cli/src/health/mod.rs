@@ -14,7 +14,7 @@ pub mod vibration;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use binlog_core::{FieldType, FormatDef, Reader, Record};
+use binlog_core::{FieldType, FormatDef, Reader, Record, FMT_TYPE};
 use serde::Serialize;
 
 use crate::common::{
@@ -305,14 +305,10 @@ struct Collected {
 fn collect(reader: &mut Reader<'_>) -> Collected {
     let mut out = Collected::default();
     let mut plans: Vec<Option<Plan>> = Vec::new();
-    let mut defined = [false; 256];
     while let Some(record) = reader.next_record() {
         let format = record.format();
-        if format.name() == "FMT" {
-            let ty = record.u64(0).and_then(|ty| defined.get_mut(ty as usize));
-            if ty.is_some_and(|ty| std::mem::replace(ty, true)) {
-                out.clock.log_starts();
-            }
+        if format.type_id() == FMT_TYPE && record.u64(0) == Some(u64::from(FMT_TYPE)) {
+            out.clock.log_starts();
         }
         let slot = format.serial() as usize;
         if slot >= plans.len() {
@@ -1344,6 +1340,45 @@ mod tests {
             let report = ekf(&bytes);
             assert_eq!(report.verdict, Verdict::Fail);
             assert_eq!((report.source, report.samples), (Some("NKF4"), 22));
+        }
+    }
+
+    /// Three records after a gap of 6 s were taken for damage, because the
+    /// clock of the second flight starts just after the gap did.
+    #[test]
+    fn a_gap_before_a_restart_does_not_hide_a_joined_flight() {
+        let mut log = joined_log();
+        for s in (0..20).chain(25..28) {
+            ekf_row(&mut log, 1, Val::UInt(s * 1_000_000), 0, 0.1, 0);
+        }
+        for s in 20..42 {
+            ekf_row(&mut log, 2, Val::UInt(s * 1_000_000), 0, 2.0, 0);
+        }
+        let ekf = analyze(&log.finish(), "f.bin", &HealthOptions::default()).ekf;
+        assert_eq!(ekf.verdict, Verdict::Fail);
+        assert_eq!((ekf.source, ekf.samples), (Some("NKF4"), 22));
+    }
+
+    /// Any message type that was defined again counted as the start of a
+    /// log, so next to a damaged timestamp it split the flight.
+    #[test]
+    fn a_repeated_definition_does_not_split_a_flight() {
+        for damaged in [false, true] {
+            let mut log = joined_log();
+            for i in 0..20u64 {
+                let hit = damaged && i == 10;
+                let time = if hit { 0 } else { 1_000_000 + i * 100_000 };
+                let volt = 16.4 - i.saturating_sub(15) as f64;
+                battery_row(&mut log, 3, Val::UInt(time), volt, 10.0);
+                if hit {
+                    let columns = "TimeUS,C,SV,SP,SH,SM,FS,TS,SS,PI";
+                    log.add_format(1, "XKF4", "QBccccHBHb", columns).unwrap();
+                }
+            }
+            let battery = analyze(&log.finish(), "f.bin", &HealthOptions::default()).battery;
+            assert_eq!(battery.verdict, Verdict::Fail, "{battery:?}");
+            assert_eq!(battery.samples, 20);
+            assert_eq!(battery.consumed_mah, Some(5.3));
         }
     }
 

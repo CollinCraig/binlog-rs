@@ -66,9 +66,9 @@ pub(crate) struct FlightClock {
 }
 
 impl FlightClock {
-    /// Notes that a message type was defined again. Every log starts with
-    /// its definitions, so this is where a file was joined, and a clock that
-    /// jumps here is not damaged.
+    /// Notes the definition of `FMT` itself. Every log starts with it, so
+    /// further on it is where a file was joined, and a clock that jumps there
+    /// is not damaged.
     pub(crate) fn log_starts(&mut self) {
         self.joined = true;
     }
@@ -159,9 +159,9 @@ impl FlightClock {
     /// clock is soon back at `last` as if nothing had happened.
     ///
     /// A clock that starts again can also pass its old time, so both the way
-    /// out and the way back have to be out of the ordinary, and records from
-    /// an earlier time must not run on like a flight. Nor does a clock come
-    /// back from another log.
+    /// out and the way back have to be out of the ordinary, and the records
+    /// in between must not run on like a flight, unless they are far in the
+    /// future. Nor does a clock come back from another log.
     fn excursion(&self, i: usize, last: u64, usual: i128) -> Option<usize> {
         let mut records = 0;
         let mut advances = 0;
@@ -175,7 +175,7 @@ impl FlightClock {
             }
             records += tail.records;
             advances += tail.advances;
-            let runs_on = tail.advances >= 2 && tail.first < last;
+            let runs_on = tail.advances >= 2 && step(last, tail.first) <= STRAY_US;
             if runs_on || (records > MAX_DAMAGED && advances > 0) {
                 return None;
             }

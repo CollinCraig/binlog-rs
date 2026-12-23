@@ -7,7 +7,8 @@
 //! way that leaves the records of the fault readable: junk between records,
 //! records full of NaN, a bad timestamp on the fault itself, a cut after the
 //! fault, or a second flight joined on with its clock starting again. Two
-//! joined flights of different aircraft setups grade as the worse of the two.
+//! joined flights of different aircraft setups and log rates grade as the
+//! worse of the two.
 
 use binlog_cli::health::{self, HealthOptions, HealthReport};
 use binlog_cli::Verdict;
@@ -26,8 +27,9 @@ const BAT: u8 = 28;
 const MAG: u8 = 29;
 const RCOU: u8 = 30;
 const CURR: u8 = 31;
+const NKF4: u8 = 32;
 
-const LAYOUTS: [(u8, &str, &str, &str); 10] = [
+const LAYOUTS: [(u8, &str, &str, &str); 11] = [
     (MSG, "MSG", "QZ", "TimeUS,Message"),
     (ERR, "ERR", "QBB", "TimeUS,Subsys,ECode"),
     (EV, "EV", "QB", "TimeUS,Id"),
@@ -48,6 +50,12 @@ const LAYOUTS: [(u8, &str, &str, &str); 10] = [
     (MAG, "MAG", "QBhhh", "TimeUS,I,MagX,MagY,MagZ"),
     (RCOU, "RCOU", "QHHHH", "TimeUS,C1,C2,C3,C4"),
     (CURR, "CURR", "QBfff", "TimeUS,Inst,Volt,Curr,CurrTot"),
+    (
+        NKF4,
+        "NKF4",
+        "QBccccHBIb",
+        "TimeUS,C,SV,SP,SH,SM,FS,TS,SS,PI",
+    ),
 ];
 
 /// `cases` runs per property, or `PROPTEST_CASES` if that is set.
@@ -126,6 +134,13 @@ const PLAIN: Carrier = Carrier {
 struct Setup {
     /// Boot time of the first record.
     start_us: u64,
+    /// Time from tick to tick.
+    tick_us: u64,
+    /// `IMU` and `VIBE`, the EKF, the battery and the compass are logged on
+    /// every tick, or on one in so many.
+    every: [usize; 4],
+    /// The EKF generations in the log: `XKF4`, `NKF4` or both.
+    ekf: &'static [u8],
     /// EKF cores in the log, and the one that is primary.
     cores: u64,
     primary: u64,
@@ -142,6 +157,9 @@ struct Setup {
 
 const HOVER: Setup = Setup {
     start_us: 1_000_000,
+    tick_us: 100_000,
+    every: [1; 4],
+    ekf: &[XKF4],
     cores: 1,
     primary: 0,
     battery: BAT,
@@ -151,27 +169,36 @@ const HOVER: Setup = Setup {
 };
 
 fn setups() -> impl Strategy<Value = Setup> {
-    (
-        // Every flight lasts 8 s, so the clock of the second steps back.
+    let pace = (
+        // Every flight lasts at least 8 s, so the clock of the second steps
+        // back.
         0u64..5_000_000,
+        proptest::sample::select(vec![100_000, 500_000, 2_000_000]),
+        proptest::array::uniform4(proptest::sample::select(vec![1, 1, 3, 12])),
+    );
+    let ekf = (
+        proptest::sample::select(vec![&[XKF4][..], &[NKF4], &[XKF4, NKF4]]),
         1u64..=3,
         any::<Index>(),
+    );
+    let load = (
         any::<bool>(),
         proptest::sample::select(vec![15.6, 16.0, 16.6]),
         any::<bool>(),
         proptest::sample::select(vec![0, 100, -100]),
-    )
-        .prop_map(
-            |(start_us, cores, primary, old, rest_v, idle, field_swing)| Setup {
-                start_us,
-                cores,
-                primary: primary.index(cores as usize) as u64,
-                battery: if old { CURR } else { BAT },
-                rest_v,
-                idle,
-                field_swing,
-            },
-        )
+    );
+    (pace, ekf, load).prop_map(|(pace, ekf, load)| Setup {
+        start_us: pace.0,
+        tick_us: pace.1,
+        every: pace.2,
+        ekf: ekf.0,
+        cores: ekf.1,
+        primary: ekf.2.index(ekf.1 as usize) as u64,
+        battery: if load.0 { CURR } else { BAT },
+        rest_v: load.1,
+        idle: load.2,
+        field_swing: load.3,
+    })
 }
 
 /// A log and the offsets at which its records start, end included.
@@ -206,7 +233,8 @@ fn flight_of(setup: Setup, fault: Option<(Fault, usize, Carrier)>, nan_ticks: &[
         &[u(setup.start_us), Val::Str("ArduCopter V4.6.0 (abcdef12)")],
     );
     for tick in 0..TICKS {
-        let time = setup.start_us + tick as u64 * 100_000;
+        let time = setup.start_us + tick as u64 * setup.tick_us;
+        let [imu, ekf, battery, compass] = setup.every.map(|every| tick % every == 0);
         let here = |kind: Fault, ticks: usize| {
             fault
                 .filter(|(which, at, _)| *which == kind && (*at..at + ticks).contains(&tick))
@@ -219,10 +247,10 @@ fn flight_of(setup: Setup, fault: Option<(Fault, usize, Carrier)>, nan_ticks: &[
             _ => f(value),
         };
 
-        for step in 0..10u64 {
+        for step in 0..if imu { 10u64 } else { 0 } {
             let t = (tick as u64 * 10 + step) as f64 / 100.0;
             let shake = 0.3 * (std::f64::consts::TAU * 20.0 * t).sin();
-            let mut row = vec![u(time + step * 10_000), u(0)];
+            let mut row = vec![u(time + step * setup.tick_us / 10), u(0)];
             row.extend([0.0, 0.0, 0.0, shake, shake, shake - 9.81].map(f));
             add(&mut log, IMU, &row);
         }
@@ -230,27 +258,30 @@ fn flight_of(setup: Setup, fault: Option<(Fault, usize, Carrier)>, nan_ticks: &[
         let level = here(Fault::VibeLevel, 1);
         let clip = here(Fault::Clipping, TICKS);
         let carrier = level.or(clip);
-        add(
-            &mut log,
-            VIBE,
-            &[
-                stamp(carrier),
-                u(0),
-                f(if level.is_some() { 75.0 } else { 2.0 }),
-                beside(carrier, 2.0),
-                beside(carrier, 3.0),
-                u(if clip.is_some() { 150 } else { 0 }),
-            ],
-        );
+        let row = [
+            stamp(carrier),
+            u(0),
+            f(if level.is_some() { 75.0 } else { 2.0 }),
+            beside(carrier, 2.0),
+            beside(carrier, 3.0),
+            u(if clip.is_some() { 150 } else { 0 }),
+        ];
+        if imu {
+            add(&mut log, VIBE, &row);
+        }
 
         let ratio = here(Fault::EkfRatio, 1);
         let status = here(Fault::EkfStatus, 1);
-        for core in 0..setup.cores {
+        let ids = if ekf { setup.ekf } else { &[] };
+        for (id, core) in ids
+            .iter()
+            .flat_map(|id| (0..setup.cores).map(move |core| (*id, core)))
+        {
             // The other cores do badly, which must not be graded.
             let primary = core == setup.primary;
             add(
                 &mut log,
-                XKF4,
+                id,
                 &[
                     stamp(ratio.or(status)),
                     u(core),
@@ -281,24 +312,25 @@ fn flight_of(setup: Setup, fault: Option<(Fault, usize, Carrier)>, nan_ticks: &[
             _ => setup.rest_v - 0.02 * amps,
         };
         let carrier = low.or(dip);
-        add(
-            &mut log,
-            setup.battery,
-            &[
-                stamp(carrier),
-                u(0),
-                f(volts),
-                beside(carrier, amps),
-                beside(carrier, tick as f64),
-            ],
-        );
+        let row = [
+            stamp(carrier),
+            u(0),
+            f(volts),
+            beside(carrier, amps),
+            beside(carrier, tick as f64),
+        ];
+        if battery {
+            add(&mut log, setup.battery, &row);
+        }
 
         let wobble = (tick % 3) as i64 + i64::from(high) * setup.field_swing;
-        add(
-            &mut log,
-            MAG,
-            &[u(time), u(0), i(200 + wobble), i(50), i(-400)],
-        );
+        if compass {
+            add(
+                &mut log,
+                MAG,
+                &[u(time), u(0), i(200 + wobble), i(50), i(-400)],
+            );
+        }
 
         let ceiling = here(Fault::Saturation, 1);
         add(
@@ -429,8 +461,6 @@ proptest! {
         ],
         nan_ticks in vec(0..TICKS, 0..20),
     ) {
-        // A voltage step is only a dip between readings at most 1 s apart.
-        let time_us = time_us.filter(|_| fault != Fault::VoltageDip);
         let carrier = Carrier { nan_beside, time_us };
         assert_seen(fault, &flight(Some((fault, tick, carrier)), &nan_ticks).bytes)?;
     }

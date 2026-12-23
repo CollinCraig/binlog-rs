@@ -1,5 +1,6 @@
 //! Additional post-flight triage indicators. All timestamps are boot microseconds.
 use super::ekf::{lane_changes, EkfFamily, Lane};
+use super::flights::Flights;
 use super::integer_scale;
 use crate::common::MAX_LISTED_EVENTS;
 use crate::names::{error_code_name, error_subsystem_name, event_name, Vehicle};
@@ -33,7 +34,7 @@ const LIMITS: Thresholds = Thresholds {
     ceiling_us: 1950,
 };
 
-/// One reading: flight (see [`FlightClock`](super::FlightClock)), boot
+/// One reading: flight (its segment until [`Collector::settle`]), boot
 /// microseconds, value.
 type Reading = (u32, u64, f64);
 
@@ -226,6 +227,15 @@ impl Collector {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Replaces the segment of every reading with its flight.
+    pub(super) fn settle(&mut self, flights: &Flights) {
+        let sources = self.current.iter_mut().chain(&mut self.voltage);
+        for row in sources.chain([&mut self.mag]).flatten() {
+            let (flight, time_us) = flights.place(row.0);
+            *row = (flight, time_us.unwrap_or(row.1), row.2);
         }
     }
 

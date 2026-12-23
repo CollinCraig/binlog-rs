@@ -7,6 +7,7 @@
 
 pub mod battery;
 pub mod ekf;
+mod flights;
 pub mod triage;
 pub mod vibration;
 
@@ -24,6 +25,7 @@ use crate::names::Vehicle;
 
 use battery::{BatteryLog, BatteryProfile, BatteryReport};
 use ekf::{EkfFamily, EkfLog, EkfReport, EkfSample, Lane};
+use flights::FlightClock;
 use vibration::{AccelSeries, VibeAcc, VibrationReport};
 
 /// Options of the health command.
@@ -100,61 +102,6 @@ pub struct HealthReport {
     pub battery: BatteryReport,
     /// Additional post-flight triage checks and supporting measurements.
     pub triage: triage::Report,
-}
-
-/// A timestamp this far behind the one before it is a clock that started
-/// again, not a record slightly out of order.
-const CLOCK_RESTART_US: u64 = 1_000_000;
-
-/// Fewer samples than this are not graded as a flight of their own: a few
-/// records with a damaged timestamp look like a short flight.
-const MIN_FLIGHT_SAMPLES: usize = 10;
-
-/// Numbers the flights of a log by their clock.
-///
-/// Timestamps count from boot, so in a file joined from two flights they
-/// start again. Sorted by time alone the flights interleave, and a sample is
-/// compared with one from the other flight. One clock follows the records of
-/// every graded message in log order, so a flight has the same number in all
-/// of them, and each check looks at one flight at a time.
-///
-/// If the clock is soon back where it was before a jump, the stamps in
-/// between were damaged and the flight goes on.
-#[derive(Debug, Default)]
-struct FlightClock {
-    flight: u32,
-    last_us: Option<u64>,
-    /// Flight and time before the latest jumps, and the stamps seen since.
-    before_jump: Vec<(u32, u64, u32)>,
-    restarts: u32,
-}
-
-/// Stamps after a jump within which the clock can still come back.
-const DAMAGED_STAMPS: u32 = 8;
-
-impl FlightClock {
-    /// The flight of the next record, in log order.
-    fn flight_at(&mut self, time_us: u64) -> u32 {
-        let near = |stamp: u64| stamp.abs_diff(time_us) <= CLOCK_RESTART_US;
-        self.before_jump.retain_mut(|(_, _, age)| {
-            *age += 1;
-            *age <= DAMAGED_STAMPS + 1
-        });
-        if let Some(last) = self.last_us.filter(|last| !near(*last)) {
-            if let Some(index) = self.before_jump.iter().rposition(|jump| near(jump.1)) {
-                self.flight = self.before_jump[index].0;
-                self.before_jump.truncate(index);
-            } else {
-                self.before_jump.push((self.flight, last, 0));
-                if time_us < last {
-                    self.restarts = self.restarts.wrapping_add(1);
-                    self.flight = self.restarts;
-                }
-            }
-        }
-        self.last_us = Some(time_us);
-        self.flight
-    }
 }
 
 /// Holds a finite value within the range of an `f32`, the type ArduPilot
@@ -369,9 +316,10 @@ fn collect(reader: &mut Reader<'_>) -> Collected {
         if let Some(stamp) = stamp {
             out.time.add(stamp);
         }
+        // The segment stands in for the flight until the end of the log.
         let flight = match stamp {
-            Some(stamp) if plan.clocked => out.clock.flight_at(stamp),
-            _ => out.clock.flight,
+            Some(stamp) if plan.clocked => out.clock.segment_at(stamp),
+            _ => out.clock.segment(),
         };
         out.triage.observe(&record, stamp, flight);
         if let Some((family, index)) = plan.lane {
@@ -496,6 +444,12 @@ fn collect(reader: &mut Reader<'_>) -> Collected {
             }
         }
     }
+    let flights = out.clock.resolve();
+    out.xkf.settle(&flights);
+    out.nkf.settle(&flights);
+    out.bat.settle(&flights);
+    out.curr.settle(&flights);
+    out.triage.settle(&flights);
     out
 }
 
@@ -1135,36 +1089,6 @@ mod tests {
         assert!((report.flight.duration_s.unwrap() - 9.98).abs() < 1e-9);
     }
 
-    #[test]
-    fn flight_clock_tells_a_restart_from_disorder_and_damage() {
-        let flights = |stamps: &[u64]| -> Vec<u32> {
-            let mut clock = FlightClock::default();
-            stamps.iter().map(|t| clock.flight_at(*t)).collect()
-        };
-        let s = 1_000_000;
-        // Slightly out of order, and a gap: one flight.
-        assert_eq!(flights(&[5 * s, 5 * s + 9, 5 * s, 4 * s, 90 * s]), [0; 5]);
-        // The clock starts again, twice.
-        assert_eq!(
-            flights(&[8 * s, 9 * s, s, 2 * s, 3 * s, 0, s]),
-            [0, 0, 1, 1, 1, 2, 2]
-        );
-        // One damaged stamp, low or high, does not end the flight.
-        assert_eq!(flights(&[8 * s, 0, 8 * s + 9, 9 * s]), [0, 1, 0, 0]);
-        assert_eq!(flights(&[8 * s, u64::MAX, 8 * s + 9, 9 * s]), [0; 4]);
-        // Nor do a few in a row, but the clock cannot come back later on.
-        assert_eq!(
-            flights(&[8 * s, 0, u64::MAX, 3 * s, 8 * s + 9]),
-            [0, 1, 1, 2, 0]
-        );
-        let long: Vec<u64> = [8 * s]
-            .into_iter()
-            .chain((0..20).map(|i| i * s / 10))
-            .chain([8 * s + 9, 9 * s])
-            .collect();
-        assert_eq!(flights(&long)[1..], [1; 22]);
-    }
-
     /// Until the `C` column, firmware wrote the second core as `NKF9` and
     /// `XKF9`. A failing primary core 1 passed, because core 0 was graded.
     #[test]
@@ -1327,6 +1251,112 @@ mod tests {
         }]);
         assert_eq!(alone[0].battery.verdict, Verdict::Pass);
         assert_eq!(alone[0].triage.voltage_dips, Verdict::Pass);
+    }
+
+    /// The verdict of flights on their own, and joined in either order. A
+    /// flight adds its records to the log.
+    fn in_both_orders(flights: [&dyn Fn(&mut LogBuilder); 2]) -> [HealthReport; 4] {
+        let [a, b] = flights;
+        [vec![a], vec![b], vec![a, b], vec![b, a]].map(|flights| {
+            let mut log = joined_log();
+            flights.iter().for_each(|flight| flight(&mut log));
+            analyze(&log.finish(), "f.bin", &HealthOptions::default())
+        })
+    }
+
+    /// Records 2 s apart are the normal pace of a sparse log. The clock kept
+    /// going back to the first flight, with a lane change every time.
+    #[test]
+    fn sparse_joined_flights_are_no_lane_change() {
+        let lane = |start: u64, lane: i64| {
+            move |log: &mut LogBuilder| {
+                for i in 0..10 {
+                    let time = Val::UInt((start + 2 * i) * 1_000_000);
+                    ekf_row(log, 1, time, 0, 0.1, lane);
+                }
+            }
+        };
+        for report in in_both_orders([&lane(0, 0), &lane(10, 1)]) {
+            assert_eq!(report.ekf.lane_switches, 0);
+            assert_eq!(report.ekf.verdict, Verdict::Pass);
+            assert_eq!(report.triage.timeline, Verdict::Pass);
+        }
+    }
+
+    /// A flight with fewer than ten `NKF4` records, or fewer than ten from a
+    /// core that is not the primary one, was taken for damage.
+    #[test]
+    fn a_few_ekf_records_of_a_joined_flight_are_graded() {
+        let healthy = |log: &mut LogBuilder| {
+            for i in 0..20 {
+                ekf_row(log, 1, Val::UInt(i * 1_000_000), 0, 0.1, 0);
+            }
+        };
+        for (id, lane) in [(2, 0), (1, 1)] {
+            let short = |log: &mut LogBuilder| {
+                for i in 0..20 {
+                    let time = Val::UInt(i * 1_000_000);
+                    battery_row(log, 3, time, 16.4, 10.0);
+                    if i % 3 == 0 {
+                        ekf_row(log, id, time, 0, 2.0, lane);
+                    }
+                }
+            };
+            let reports = in_both_orders([&healthy, &short]);
+            let verdicts = reports.map(|report| report.ekf.verdict);
+            let [pass, fail] = [Verdict::Pass, Verdict::Fail];
+            assert_eq!(verdicts, [pass, fail, fail, fail], "{id}");
+        }
+    }
+
+    /// Of two flights with the same verdict the EKF3 one was reported, even
+    /// if the EKF2 one was further past the limits.
+    #[test]
+    fn the_worse_ekf_generation_is_reported() {
+        for (sv, lanes, source) in [(4.0, 1, "NKF4"), (1.1, 6, "NKF4"), (1.1, 1, "XKF4")] {
+            let xkf = |log: &mut LogBuilder| {
+                for i in 0..40 {
+                    ekf_row(log, 1, Val::UInt(i * 100_000), 0, 1.2, 0);
+                }
+            };
+            let nkf = |log: &mut LogBuilder| {
+                for i in 0..40 {
+                    let lane = (i / 6 % lanes.min(2)) as i64;
+                    ekf_row(log, 2, Val::UInt(i * 100_000), 0, sv, lane);
+                }
+            };
+            for report in &in_both_orders([&xkf, &nkf])[2..] {
+                assert_eq!(report.ekf.verdict, Verdict::Fail);
+                assert_eq!(report.ekf.source, Some(source), "{sv} {lanes}");
+            }
+        }
+    }
+
+    /// Seven battery records are too few to grade. They were added to the
+    /// other flight, which then failed on the voltage of a different pack.
+    #[test]
+    fn a_few_battery_records_stay_in_their_flight() {
+        let flight = |count: u64, volt: f64| {
+            move |log: &mut LogBuilder| {
+                for i in 0..200 {
+                    let time = Val::UInt(i * 100_000);
+                    ekf_row(log, 1, time, 0, 0.1, 0);
+                    if i % 10 == 0 && i / 10 < count {
+                        battery_row(log, 3, time, volt, 10.0);
+                    }
+                }
+            }
+        };
+        let reports = in_both_orders([&flight(20, 16.4), &flight(7, 12.3)]);
+        let verdicts = reports.each_ref().map(|report| report.battery.verdict);
+        let [pass, no_data] = [Verdict::Pass, Verdict::NoData];
+        assert_eq!(verdicts, [pass, no_data, pass, pass]);
+        for report in &reports[2..] {
+            assert_eq!(report.battery.samples, 20);
+            let note = &report.battery.notes[0];
+            assert!(note.contains("holds 2 flights"), "{note}");
+            assert!(note.contains("1 not graded"), "{note}");
+        }
     }
 
     /// Doubles past the range of an `f32` were infinite as accelerometer

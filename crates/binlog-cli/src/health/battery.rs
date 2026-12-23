@@ -4,15 +4,27 @@
 //! Default chemistry profiles, limits, and estimators for LiPo and Li-ion packs.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use super::{FlightClock, MIN_FLIGHT_SAMPLES};
+use super::flights::{FlightClock, Flights};
 use crate::common::{median, percentile, round_opt, round_to, Limit, Verdict};
 
 /// Below this spread of current (97.5th minus 2.5th percentile, in A) the
 /// resistance estimate is not trustworthy and is not reported.
 pub const MIN_CURRENT_SPAN_A: f64 = 3.0;
+
+/// A flight with fewer valid samples is not graded.
+const MIN_SAMPLES: usize = 10;
+/// A current is checked against the voltage if it is this far, in A, and
+/// this many times above the next lower one.
+const OUTLIER_GAP_A: f64 = 5.0;
+const OUTLIER_FACTOR: f64 = 1.5;
+/// No battery monitor measures more than this, in A.
+const MAX_CURRENT_A: f64 = 10_000.0;
+/// No pack has less resistance than this per volt, in ohm: 1 mOhm for 4S.
+const MIN_OHM_PER_VOLT: f64 = 6e-5;
 
 /// Cell chemistry of a battery profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -212,7 +224,7 @@ impl BatterySeries {
 #[derive(Debug, Default)]
 pub(crate) struct BatteryLog {
     series: BatterySeries,
-    /// Flight of every sample (see [`FlightClock`]).
+    /// Flight of every sample, its segment until [`BatteryLog::settle`].
     flights: Vec<u32>,
 }
 
@@ -221,6 +233,15 @@ impl BatteryLog {
     pub(crate) fn push(&mut self, flight: u32, t: f64, volt: f64, curr: f64, mah: f64, res: f64) {
         self.flights.push(flight);
         self.series.push(t, volt, curr, mah, res);
+    }
+
+    /// Replaces the segment of every sample with its flight.
+    pub(crate) fn settle(&mut self, flights: &Flights) {
+        for (segment, t) in self.flights.iter_mut().zip(&mut self.series.t) {
+            let (flight, time_us) = flights.place(*segment);
+            *segment = flight;
+            *t = time_us.map_or(*t, |us| us as f64 / 1e6);
+        }
     }
 }
 
@@ -574,23 +595,104 @@ pub fn resistance_binned(
     (sxx > 0.0).then(|| -sxy / sxx)
 }
 
-/// The sample with the highest current, if that is more than twice the
-/// second highest. One such sample is corrupt far more often than it is
-/// load, and in a short series it decides the resistance and what counts as
-/// idle.
-fn lone_spike(curr: &[f64]) -> Option<usize> {
-    let mut peak: Option<usize> = None;
-    let mut second = 1.0f64;
-    for (i, &c) in curr.iter().enumerate().filter(|(_, c)| c.is_finite()) {
-        match peak {
-            Some(at) if c <= curr[at] => second = second.max(c),
-            _ => {
-                second = peak.map_or(second, |at| second.max(curr[at]));
-                peak = Some(i);
+/// Which currents are corrupt.
+#[derive(Debug)]
+struct CurrentCheck {
+    corrupt: Vec<bool>,
+    /// The voltage confirms that a few samples are far above the others.
+    burst: bool,
+}
+
+/// Finds currents that the voltage contradicts.
+///
+/// A load pulls the voltage down, a corrupt reading does not. So currents
+/// far above all lower ones only count if the voltage falls when they start
+/// and recovers when they end, by about as much as it does for the other
+/// load steps. Negative currents, from charging, have to raise it. A single
+/// real burst passes this check, and several corrupt samples do not.
+fn check_currents(volt: &[f64], curr: &[f64]) -> CurrentCheck {
+    let mut check = CurrentCheck {
+        corrupt: curr.iter().map(|c| c.abs() > MAX_CURRENT_A).collect(),
+        burst: false,
+    };
+    // Negative ones first: next to a real burst, a corrupt one would make
+    // the load step look larger than the voltage says.
+    for sign in [-1.0, 1.0] {
+        let mut order: Vec<usize> = (0..curr.len())
+            .filter(|&i| curr[i].is_finite() && !check.corrupt[i])
+            .collect();
+        order.sort_by(|a, b| (sign * curr[*a]).total_cmp(&(sign * curr[*b])));
+        // From the most extreme gap to the middle. The factor and the
+        // highest current allow about 20 gaps, whatever the log contains.
+        for k in (order.len() / 2 + 1..order.len()).rev() {
+            let (lower, upper) = (sign * curr[order[k - 1]], sign * curr[order[k]]);
+            let gap =
+                upper > 0.0 && upper - lower >= OUTLIER_GAP_A && upper > OUTLIER_FACTOR * lower;
+            if gap && confirm_outliers(volt, curr, sign, upper, &mut check.corrupt) {
+                check.burst |= sign > 0.0;
+                break;
             }
         }
     }
-    peak.filter(|&at| curr[at] > 2.0 * second)
+    check
+}
+
+/// Checks the samples whose current times `sign` is at least `limit`, one
+/// uninterrupted run at a time, and marks the runs that the voltage
+/// contradicts. True if it confirms at least one.
+fn confirm_outliers(
+    volt: &[f64],
+    curr: &[f64],
+    sign: f64,
+    limit: f64,
+    corrupt: &mut [bool],
+) -> bool {
+    let known: Vec<usize> = (0..curr.len())
+        .filter(|&i| curr[i].is_finite() && !corrupt[i])
+        .collect();
+    let is_outlier = |i: usize| sign * curr[i] >= limit;
+    // Resistance from the load steps between the other samples. Neighbours
+    // have the same charge, so its slow fall does not matter.
+    let mut others = known.iter().copied().filter(|&i| !is_outlier(i));
+    let mut before = others.next();
+    let mut steps: Vec<f64> = Vec::new();
+    for i in others {
+        if let Some(j) = before.replace(i) {
+            let step = curr[i] - curr[j];
+            if step.abs() >= MIN_CURRENT_SPAN_A {
+                steps.push((volt[j] - volt[i]) / step);
+            }
+        }
+    }
+    // A run that starts or ends together with another load step shows half
+    // of the resistance.
+    let usual = 0.4 * median(&mut steps).unwrap_or(0.0);
+
+    let mut confirmed = false;
+    let mut start = 0;
+    for run in known.chunk_by(|a, b| is_outlier(*a) == is_outlier(*b)) {
+        let end = start + run.len();
+        if is_outlier(run[0]) {
+            let before = start.checked_sub(1).map(|at| (known[at], run[0]));
+            let after = known.get(end).map(|&next| (next, run[run.len() - 1]));
+            let (mut drop, mut step) = (0.0, 0.0);
+            for (other, outlier) in before.into_iter().chain(after) {
+                drop += volt[other] - volt[outlier];
+                step += curr[outlier] - curr[other];
+            }
+            // A step of zero means that there is nothing to compare with.
+            let floor = usual.max(MIN_OHM_PER_VOLT * volt[run[0]]);
+            if step == 0.0 || drop / step >= floor {
+                confirmed = true;
+            } else {
+                for &i in run {
+                    corrupt[i] = true;
+                }
+            }
+        }
+        start = end;
+    }
+    confirmed
 }
 
 /// Grades a battery series against a profile.
@@ -606,17 +708,13 @@ pub fn analyze(
     instance: u64,
 ) -> BatteryReport {
     let mut clock = FlightClock::default();
-    let flights: Vec<u32> = series
-        .t
-        .iter()
-        .map(|t| clock.flight_at((t * 1e6) as u64))
-        .collect();
-    analyze_flights(
-        &[(source, series, &flights)],
-        profile,
-        cells_override,
-        instance,
-    )
+    let segments = series.t.iter().map(|t| clock.segment_at((t * 1e6) as u64));
+    let mut log = BatteryLog {
+        flights: segments.collect(),
+        series: series.clone(),
+    };
+    log.settle(&clock.resolve());
+    analyze_flights(&[(source, &log)], profile, cells_override, instance)
 }
 
 /// [`analyze`] on what `health` collected. `BAT` is preferred within a
@@ -627,133 +725,87 @@ pub(crate) fn analyze_collected(
     profile: &BatteryProfile,
     cells_override: Option<u32>,
 ) -> BatteryReport {
-    let sources = [
-        ("BAT", &bat.series, bat.flights.as_slice()),
-        ("CURR", &curr.series, curr.flights.as_slice()),
-    ];
+    let sources = [("BAT", bat), ("CURR", curr)];
     analyze_flights(&sources, profile, cells_override, 0)
 }
 
-/// One message that carries battery samples: its name, the samples and the
-/// flight of each.
-type Source<'a> = (&'static str, &'a BatterySeries, &'a [u32]);
-
-/// Grades every flight on its own and returns the worst report. `sources` in
-/// order of preference.
+/// Grades every flight on its own and returns the worst report. `sources`
+/// are the messages that carry battery samples, in order of preference.
 fn analyze_flights(
-    sources: &[Source<'_>],
+    sources: &[(&'static str, &BatteryLog)],
     profile: &BatteryProfile,
     cells_override: Option<u32>,
     instance: u64,
 ) -> BatteryReport {
-    if sources.iter().all(|(_, series, _)| series.is_empty()) {
+    if sources.iter().all(|(_, log)| log.series.is_empty()) {
         return BatteryReport::no_data(profile, "no BAT or CURR records in the log");
     }
-    // Samples with a plausible voltage, and how many each flight has.
-    let mut counts: BTreeMap<u32, [usize; 2]> = BTreeMap::new();
-    let mut valid: Vec<Vec<usize>> = Vec::with_capacity(sources.len());
-    for (slot, (_, series, flights)) in sources.iter().enumerate() {
-        let keep: Vec<usize> = (0..series.len())
-            .filter(|&i| series.volt[i].is_finite() && series.volt[i] > 0.5)
-            .collect();
-        for &i in &keep {
-            counts.entry(flights[i]).or_default()[slot] += 1;
+    // The samples with a plausible voltage, per flight and source.
+    let mut valid: BTreeMap<u32, Vec<Vec<usize>>> = BTreeMap::new();
+    for (slot, (_, log)) in sources.iter().enumerate() {
+        for (i, (&flight, volt)) in log.flights.iter().zip(&log.series.volt).enumerate() {
+            if volt.is_finite() && *volt > 0.5 {
+                let of_flight = valid.entry(flight).or_default();
+                of_flight.resize(sources.len(), Vec::new());
+                of_flight[slot].push(i);
+            }
         }
-        valid.push(keep);
     }
-    // The source of a flight: the first that has enough samples to grade.
-    let source_of = |flight: u32| {
-        let count = counts.get(&flight).copied().unwrap_or_default();
-        (0..count.len())
-            .find(|&slot| count[slot] >= MIN_FLIGHT_SAMPLES)
-            .unwrap_or(usize::from(count[0] == 0))
-    };
 
-    let mut worst: Option<(BatteryReport, f64, u32)> = None;
+    let flights = valid.len();
+    let mut worst: Option<(BatteryReport, f64)> = None;
+    let mut worst_start = 0.0;
     let mut graded = 0usize;
-    for (slot, &(source, series, flights)) in sources.iter().enumerate() {
-        let of_source: Vec<(u32, usize)> = counts
-            .iter()
-            .filter(|(flight, _)| source_of(**flight) == slot)
-            .map(|(flight, count)| (*flight, count[slot]))
-            .collect();
-        let long: Vec<u32> = of_source
-            .iter()
-            .filter(|(_, count)| *count >= MIN_FLIGHT_SAMPLES)
-            .map(|(flight, _)| *flight)
-            .collect();
-        // A few samples on their own are mostly a damaged timestamp. They
-        // count towards the flight before them, or else the first one, so
-        // that a low voltage among them is not lost.
-        let mut groups: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-        for &i in &valid[slot] {
-            let flight = flights[i];
-            if source_of(flight) != slot {
-                continue;
-            }
-            let before = long.partition_point(|f| *f <= flight);
-            let group = long
-                .get(before.saturating_sub(1))
-                .or(of_source.first().map(|(first, _)| first))
-                .copied()
-                .unwrap_or(flight);
-            groups.entry(group).or_default().push(i);
-        }
-        for (flight, keep) in groups {
-            if keep.len() < MIN_FLIGHT_SAMPLES {
-                continue;
-            }
-            graded += 1;
-            let report = analyze_flight(
-                (source, series, flights),
-                &keep,
-                flight,
-                profile,
-                cells_override,
-                instance,
-            );
-            let severity = report.severity();
-            let replaces = worst.as_ref().is_none_or(|(other, other_severity, _)| {
-                report.verdict > other.verdict
-                    || (report.verdict == other.verdict && severity > *other_severity)
-            });
-            if replaces {
-                worst = Some((report, severity, flight));
-            }
+    for of_flight in valid.into_values() {
+        let mut candidates = sources.iter().zip(&of_flight);
+        let Some(((source, log), keep)) = candidates.find(|(_, keep)| keep.len() >= MIN_SAMPLES)
+        else {
+            continue;
+        };
+        graded += 1;
+        let series = &log.series;
+        let report = analyze_flight(source, series, keep, profile, cells_override, instance);
+        let severity = report.severity();
+        let replaces = worst.as_ref().is_none_or(|(other, other_severity)| {
+            report.verdict > other.verdict
+                || (report.verdict == other.verdict && severity > *other_severity)
+        });
+        if replaces {
+            worst = Some((report, severity));
+            worst_start = series.t[keep[0]];
         }
     }
-    let Some((mut report, _, flight)) = worst else {
+    let Some((mut report, _)) = worst else {
         return BatteryReport::no_data(profile, "fewer than 10 valid battery samples");
     };
-    if graded > 1 {
-        let start = sources
-            .iter()
-            .find(|(source, _, _)| Some(*source) == report.source)
-            .and_then(|(_, series, flights)| {
-                let first = flights.iter().position(|f| *f == flight)?;
-                series.t.get(first).copied()
-            })
-            .unwrap_or(0.0);
-        report.notes.push(format!(
-            "the clock starts again in this log, which holds {graded} flights: \
-             these are the figures of the worst one, whose battery records start at {start:.1} s"
-        ));
+    if flights > 1 {
+        let mut note = format!(
+            "the clock starts again in this log, which holds {flights} flights: \
+             these are the figures of the worst one, whose battery records start at \
+             {worst_start:.1} s"
+        );
+        if graded < flights {
+            let _ = write!(
+                note,
+                " ({} not graded: fewer than {MIN_SAMPLES} valid battery samples)",
+                flights - graded
+            );
+        }
+        report.notes.push(note);
     }
     report
 }
 
-/// Grades the samples `keep` of one flight. A few of them can be from
-/// another flight number if their timestamps are damaged.
+/// Grades the samples `keep` of one flight.
 fn analyze_flight(
-    (source, series, flights): Source<'_>,
+    source: &'static str,
+    series: &BatterySeries,
     keep: &[usize],
-    flight: u32,
     profile: &BatteryProfile,
     cells_override: Option<u32>,
     instance: u64,
 ) -> BatteryReport {
     let pick = |v: &[f64]| -> Vec<f64> { keep.iter().map(|&i| v[i]).collect() };
-    let flights: Vec<u32> = keep.iter().map(|&i| flights[i]).collect();
     let t = pick(&series.t);
     let volt = pick(&series.volt);
     let curr_raw = pick(&series.curr);
@@ -762,21 +814,23 @@ fn analyze_flight(
     let n = volt.len();
 
     let finite_curr = curr_raw.iter().filter(|c| c.is_finite()).count();
-    let peak_curr = curr_raw
-        .iter()
-        .copied()
-        .filter(|c| c.is_finite())
-        .fold(f64::NEG_INFINITY, f64::max);
-    let has_current = finite_curr > n / 2 && peak_curr > 0.2;
-    // The current of the spike is a gap; its voltage still counts.
-    let spike = lone_spike(&curr_raw);
+    let highest = |values: &[f64]| {
+        let finite = values.iter().copied().filter(|c| c.is_finite());
+        finite.fold(f64::NEG_INFINITY, f64::max)
+    };
+    // As logged, corrupt or not. Nothing is computed from it.
+    let logged_peak = highest(&curr_raw);
+    // A corrupt current is a gap; its voltage still counts.
+    let CurrentCheck { corrupt, burst } = check_currents(&volt, &curr_raw);
     let curr = {
         let mut known = curr_raw;
-        if let Some(at) = spike {
-            known[at] = f64::NAN;
+        for (value, _) in known.iter_mut().zip(&corrupt).filter(|(_, bad)| **bad) {
+            *value = f64::NAN;
         }
         fill_gaps(&known)
     };
+    let peak_curr = highest(&curr);
+    let has_current = finite_curr > n / 2 && peak_curr > 0.2;
 
     // Charge used: the logged counter if it is there, else integrated current.
     let finite_mah = mah_raw.iter().filter(|q| q.is_finite()).count();
@@ -787,11 +841,8 @@ fn analyze_flight(
     } else {
         let mut total = 0.0;
         let mut out = Vec::with_capacity(n);
-        // Time only passes between samples of the same clock.
-        let mut last: BTreeMap<u32, f64> = BTreeMap::new();
         for i in 0..n {
-            let dt = t[i] - last.insert(flights[i], t[i]).unwrap_or(t[i]);
-            total += curr[i] * dt / 3.6;
+            total += curr[i] * (t[i] - t[i.saturating_sub(1)]) / 3.6;
             out.push(total);
         }
         out
@@ -884,27 +935,28 @@ fn analyze_flight(
             "no current sensor data: resistance and sag are not available",
         ));
     } else {
-        let (span, high_curr) = {
+        let span = {
             let mut sorted = curr.clone();
             let hi = percentile(&mut sorted, 97.5).unwrap_or(0.0);
             let lo = percentile(&mut sorted, 2.5).unwrap_or(0.0);
-            // In a short series the percentiles lean on the highest and the
-            // lowest sample. Leave those two out: one of them can be corrupt.
-            let (hi, lo) = (hi.min(sorted[n - 2]), lo.max(sorted[1]));
-            (hi - lo, hi)
+            // The percentiles miss a burst of one sample.
+            if burst && hi - lo < MIN_CURRENT_SPAN_A {
+                peak_curr - sorted[0]
+            } else {
+                hi - lo
+            }
         };
         let mean_curr = curr.iter().sum::<f64>() / n as f64;
         report.current = Some(CurrentStats {
-            peak_a: round_to(peak_curr, 2),
+            peak_a: round_to(logged_peak, 2),
             mean_a: round_to(mean_curr, 2),
             span_a: round_to(span, 2),
         });
         report.consumed_mah = Some(round_to(mah[n - 1], 1));
 
-        // The held value of the spike does not belong to its voltage.
-        let measured = |v: &[f64]| -> Vec<f64> {
-            (0..n).filter(|i| Some(*i) != spike).map(|i| v[i]).collect()
-        };
+        // The value held over a corrupt current does not belong to its voltage.
+        let measured =
+            |v: &[f64]| -> Vec<f64> { (0..n).filter(|i| !corrupt[*i]).map(|i| v[i]).collect() };
         let (fit_t, fit_volt) = (measured(&t), measured(&volt));
         let (fit_curr, fit_mah) = (measured(&curr), measured(&mah));
         let regression = resistance_regression(&fit_volt, &fit_curr, &fit_mah);
@@ -990,14 +1042,8 @@ fn analyze_flight(
         });
 
         // Sag: resting voltage against the lowest voltage under load.
-        // The peak counts for at most twice the 97.5th percentile: one
-        // corrupt current sample would otherwise raise the limit until the
-        // flight itself is idle.
-        let idle_limit = (0.05 * peak_curr.min(2.0 * high_curr)).max(1.0);
-        let start = flights.iter().position(|f| *f == flight).unwrap_or(0);
-        let early = (start..n)
-            .filter(|&i| flights[i] == flights[start] && (t[i] - t[start]).abs() <= 5.0)
-            .filter(|&i| Some(i) != spike);
+        let idle_limit = (0.05 * peak_curr).max(1.0);
+        let early = (0..n).filter(|&i| (t[i] - t[0]).abs() <= 5.0 && !corrupt[i]);
         let mut early_idle: Vec<f64> = early
             .clone()
             .filter(|&i| curr[i] <= idle_limit)
@@ -1032,7 +1078,7 @@ fn analyze_flight(
             percentile(&mut sorted, 95.0).unwrap_or(peak_curr)
         };
         let heavy: Vec<f64> = (0..n)
-            .filter(|&i| curr[i] >= heavy_limit)
+            .filter(|&i| curr[i] >= heavy_limit && !corrupt[i])
             .map(|i| volt[i])
             .collect();
         let loaded_v = if heavy.is_empty() {
@@ -1424,6 +1470,113 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A 10 Hz series of `n` samples from a pack of 4.15 V cells, with the
+    /// current of every sample and some of them logged wrong.
+    fn burst(
+        n: usize,
+        ohm: f64,
+        amps: impl Fn(usize) -> f64,
+        wrong: &[(usize, f64)],
+    ) -> BatteryReport {
+        let mut series = BatterySeries::default();
+        for i in 0..n {
+            let logged = wrong.iter().find(|w| w.0 == i).map_or(amps(i), |w| w.1);
+            let volt = 16.6 - ohm * amps(i);
+            series.push(i as f64 * 0.1, volt, logged, f64::NAN, f64::NAN);
+        }
+        analyze(&series, &lipo(), Some(4), "BAT", 0)
+    }
+
+    /// The limit for idle came from the corrupt sample: 3.8 A instead of
+    /// 1.9 A, and the 3 A at the start of the log were a resting pack.
+    #[test]
+    fn a_corrupt_current_does_not_raise_the_idle_limit() {
+        for n in [10, 20, 40] {
+            let amps = |i: usize| if i % 10 < 7 { 3.0 } else { 38.0 };
+            let clean = burst(n, 0.033, amps, &[]);
+            let corrupt = burst(n, 0.033, amps, &[(4, 5000.0)]);
+            for report in [clean, corrupt] {
+                assert_eq!(report.verdict, Verdict::Warn, "{n}: {report:?}");
+                assert_eq!(report.sag.unwrap().max_sag_v, 1.254);
+            }
+        }
+    }
+
+    /// One sample of real load was dropped as corrupt, and with it all
+    /// there was to measure the resistance and the sag from.
+    #[test]
+    fn a_burst_of_one_sample_is_measured() {
+        for n in [10, 20, 40, 600] {
+            for at in [0, 4, n - 1] {
+                let amps = |i: usize| if i == at { 38.0 } else { 18.0 };
+                let report = burst(n, 0.035, amps, &[]);
+                assert_eq!(report.verdict, Verdict::Warn, "{n} {at}: {report:?}");
+                assert_eq!(report.ir.unwrap().estimated_mohm, Some(35.0));
+                assert_eq!(report.sag.unwrap().max_sag_v, 1.33);
+                assert!(report.current.unwrap().span_a >= MIN_CURRENT_SPAN_A);
+            }
+        }
+    }
+
+    /// Two corrupt samples hid each other, and a negative one took charge
+    /// away.
+    #[test]
+    fn several_or_negative_corrupt_currents_change_nothing() {
+        let wrong: [&[f64]; 6] = [
+            &[5000.0, 5000.0],
+            &[-5000.0],
+            &[5000.0, -5000.0],
+            &[5000.0, 70_000.0],
+            &[-5000.0, -20.0],
+            &[100.0, 100.0],
+        ];
+        for n in [10, 20, 40] {
+            let amps = |i: usize| if i % 10 < 7 { 18.0 } else { 38.0 };
+            let clean = burst(n, 0.035, amps, &[]);
+            let clean_mah = clean.consumed_mah.unwrap();
+            for values in wrong {
+                for at in 0..=n - values.len() {
+                    let at: Vec<(usize, f64)> = (at..).zip(values.iter().copied()).collect();
+                    let report = burst(n, 0.035, amps, &at);
+                    let what = format!("{n} {at:?}: {report:?}");
+                    assert_eq!(report.verdict, clean.verdict, "{what}");
+                    assert_eq!(report.ir.unwrap().estimated_mohm, Some(35.0), "{what}");
+                    assert_eq!(report.sag.unwrap().max_sag_v, 1.33, "{what}");
+                    // At most the difference of 20 A for each of them.
+                    let off = (report.consumed_mah.unwrap() - clean_mah).abs();
+                    assert!(off <= 1.2, "{what}");
+                }
+            }
+        }
+    }
+
+    /// Charging makes the current negative and raises the voltage.
+    #[test]
+    fn a_charging_current_is_not_corrupt() {
+        let amps = |i: usize| if i % 10 < 7 { 5.0 } else { -20.0 };
+        let report = burst(40, 0.035, amps, &[]);
+        assert_eq!(report.ir.unwrap().estimated_mohm, Some(35.0));
+        assert_eq!(report.current.unwrap().mean_a, -2.5);
+    }
+
+    /// The time to a timestamp in the far future counted as flight time at
+    /// 10 A: 1,388,891.5 mAh instead of 5.4 mAh.
+    #[test]
+    fn a_damaged_timestamp_adds_no_charge() {
+        for stamp in [None, Some(1_000_000.0), Some(0.0), Some(1e13)] {
+            let mut series = BatterySeries::default();
+            for i in 0..20 {
+                let (t, curr) = match i {
+                    10 => (stamp.unwrap_or(2.0), 15.0),
+                    _ => (1.0 + f64::from(i) * 0.1, 10.0),
+                };
+                series.push(t, 16.4, curr, f64::NAN, f64::NAN);
+            }
+            let report = analyze(&series, &lipo(), Some(4), "BAT", 0);
+            assert_eq!(report.consumed_mah, Some(5.4), "{stamp:?}");
         }
     }
 

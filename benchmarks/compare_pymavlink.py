@@ -17,7 +17,8 @@ What it does:
    keeps increasing and the result is one valid DataFlash log. Format,
    unit, multiplier, parameter and text records appear once. The output is
    the same bytes on every machine; the SHA-256 is printed and stored.
-3. Checks that binlog and pymavlink count the same records per message type.
+3. Checks that binlog and pymavlink count the same records per message type,
+   and stops without a result if they do not.
 4. Times each task: one unmeasured warm-up run, then `--runs` measured runs
    (default 5), file in the page cache. Reports the median, min and max wall
    time, MB/s (10^6 bytes) and records/s over the whole log, and the peak
@@ -363,7 +364,7 @@ def main() -> int:
         diff = {k: (binlog_counts.get(k), py_decode["counts"].get(k))
                 for k in set(binlog_counts) | set(py_decode["counts"])
                 if binlog_counts.get(k) != py_decode["counts"].get(k)}
-        print(f"  record counts differ (binlog, pymavlink): {diff}", file=sys.stderr)
+        raise SystemExit(f"record counts differ (binlog, pymavlink): {diff}")
 
     print("binlog-core: decoding every record ...", file=sys.stderr)
     rs_out = work / "throughput.json"

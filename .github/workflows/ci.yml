@@ -32,6 +32,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
+      - name: API documentation has no warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
       # binlog-core promises an empty dependency list, dev-dependencies
       # included. `cargo tree` prints one line per package: the crate itself.
       - name: binlog-core has no dependencies
@@ -47,6 +51,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # --locked: the committed Cargo.lock has to work on the minimum
       # supported Rust version as it is.
+      - run: cargo test --workspace --locked
+
+  desktop:
+    # release.yml ships binaries for both. File handling differs per system
+    # (export --output locks the input on Windows), so test it before a tag.
+    name: test (stable, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
 
   aarch64:

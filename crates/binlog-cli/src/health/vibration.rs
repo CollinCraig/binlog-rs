@@ -58,8 +58,9 @@ impl AxisAcc {
 pub struct VibeAcc {
     samples: u64,
     axes: [AxisAcc; 3],
-    clip_first: Option<f64>,
-    clip_last: f64,
+    clip_last: Option<f64>,
+    /// Sum of every rise of the clip counter.
+    clip_events: f64,
 }
 
 impl VibeAcc {
@@ -70,8 +71,11 @@ impl VibeAcc {
             axis.add(v);
         }
         if let Some(clip) = clip.filter(|c| c.is_finite()) {
-            self.clip_first.get_or_insert(clip);
-            self.clip_last = clip;
+            // The counter only falls when it starts again (a reboot, in a
+            // log joined from two) or when a record is damaged or out of
+            // order. Last minus first would then hide the events before.
+            self.clip_events += (clip - self.clip_last.unwrap_or(clip)).max(0.0);
+            self.clip_last = Some(clip);
         }
     }
 }
@@ -155,7 +159,7 @@ pub struct VibeReport {
     pub y: AxisLevel,
     /// Z axis vibration level in m/s/s.
     pub z: AxisLevel,
-    /// Clipping events during the log (last counter value minus first).
+    /// Clipping events during the log (sum of the rises of the counter).
     pub clip_count: u64,
     /// Clip counter at the end of the log (events since boot).
     pub clip_total: u64,
@@ -567,10 +571,7 @@ pub fn analyze(
         // u64::MAX. The sum saturates too: a wrapping sum could turn such a
         // log into a small count that passes, and it panics in builds with
         // overflow checks.
-        let clips = match acc.clip_first {
-            Some(first) => (acc.clip_last - first).max(0.0) as u64,
-            None => 0,
-        };
+        let clips = acc.clip_events as u64;
         clip_count = clip_count.saturating_add(clips);
         let [x, y, z] = [
             acc.axes[0].stats(),
@@ -590,7 +591,7 @@ pub fn analyze(
             y,
             z,
             clip_count: clips,
-            clip_total: acc.clip_last.max(0.0) as u64,
+            clip_total: acc.clip_last.unwrap_or(0.0).max(0.0) as u64,
         });
     }
 
@@ -675,6 +676,12 @@ pub fn analyze(
     }
     if verdict == Verdict::NoData {
         reasons.push(String::from("no VIBE, IMU or ACC records in the log"));
+    } else if verdict == Verdict::Pass && max_vibe.is_none() && max_rms.is_none() {
+        // A clip counter at rest is no evidence of low vibration.
+        verdict = Verdict::NoData;
+        reasons.push(String::from(
+            "no finite vibration level or acceleration in the VIBE, IMU and ACC records",
+        ));
     }
 
     VibrationReport {
@@ -897,7 +904,7 @@ mod tests {
         assert_eq!(run([5.0, 31.0, 61.0], &[0.0, 0.0]).verdict, Verdict::Fail);
 
         // Clipping: the counter is cumulative since boot, so the events of
-        // this log are last minus first.
+        // this log are its rises.
         let report = run([5.0, 5.0, 5.0], &[40.0, 40.0, 43.0]);
         assert_eq!(report.verdict, Verdict::Warn);
         assert_eq!(report.clip_count, 3);
@@ -905,6 +912,18 @@ mod tests {
         assert!(report.reasons[0].contains("3 accelerometer clipping events"));
         assert_eq!(run([5.0, 5.0, 5.0], &[0.0, 150.0]).verdict, Verdict::Fail);
         assert_eq!(run([5.0, 5.0, 5.0], &[7.0, 7.0]).verdict, Verdict::Pass);
+
+        // A counter that starts again (two joined logs), a damaged first
+        // record and a last record out of order used to hide every event.
+        for clips in [
+            &[0.0, 90.0, 200.0, 0.0, 0.0][..],
+            &[1024.0, 0.0, 90.0, 200.0],
+            &[0.0, 90.0, 200.0, 0.0],
+        ] {
+            let report = run([5.0, 5.0, 5.0], clips);
+            assert_eq!(report.clip_count, 200, "{clips:?}");
+            assert_eq!(report.verdict, Verdict::Fail);
+        }
     }
 
     /// BL-3: one IMU's counter at u64::MAX (the cast saturates) plus a
@@ -1027,5 +1046,11 @@ mod tests {
         assert_eq!(report.max_vibe_ms2, None);
         assert_eq!(report.clip_count, 250);
         assert_eq!(report.verdict, Verdict::Fail);
+
+        // With the counter at rest nothing was measured: not a pass.
+        vibe.insert(0u8, self::vibe([f64::NAN; 3], &[0.0, 0.0]));
+        let report = analyze(&vibe, &BTreeMap::new());
+        assert_eq!(report.verdict, Verdict::NoData);
+        assert!(report.reasons[0].contains("no finite vibration level"));
     }
 }

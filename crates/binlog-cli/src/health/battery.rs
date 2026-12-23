@@ -265,7 +265,8 @@ pub struct IrMethods {
 /// Internal resistance figures.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct IrStats {
-    /// Pack resistance in milliohm: the median of the valid estimators.
+    /// Pack resistance in milliohm: the median of the valid estimators, or
+    /// the higher one if only two are valid.
     /// `None` if the current did not vary enough.
     pub estimated_mohm: Option<f64>,
     /// `estimated_mohm` divided by the cell count.
@@ -718,7 +719,15 @@ pub fn analyze(
         } else {
             let lowest = valid.iter().copied().fold(f64::INFINITY, f64::min);
             let highest = valid.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let mid = median(&mut valid).unwrap_or(0.0);
+            // The median of three shrugs off one bad estimator. The median
+            // of two is their mean: one corrupt current sample flattens the
+            // regression, and the mean would halve the resistance of a
+            // failing pack. Take the worse of two instead.
+            let mid = if valid.len() == 2 {
+                highest
+            } else {
+                median(&mut valid).unwrap_or(0.0)
+            };
             let spread = (highest - lowest) / mid.max(1e-9);
             let quality = if spread < 0.25 && r2 > 0.8 {
                 "good"
@@ -1086,6 +1095,20 @@ mod tests {
         assert!(consumed > 1500.0 && consumed < 1800.0, "{consumed}");
         let t = report.thresholds.unwrap();
         assert_eq!(t.pack_ir_mohm, Limit::new(36.0, 64.0));
+    }
+
+    #[test]
+    fn one_current_spike_does_not_hide_a_bad_pack() {
+        // 4S at 68 mOhm: past the 64 mOhm failure limit.
+        let mut series = flight(4, 4.15, 0.068, 0.0001, 0.004);
+        let ir = |s: &BatterySeries| {
+            let report = analyze(s, &lipo(), Some(4), "BAT", 0);
+            report.ir.unwrap().estimated_mohm.unwrap()
+        };
+        assert!((ir(&series) - 68.0).abs() < 1.0);
+        series.curr[1500] = 5000.0;
+        let estimate = ir(&series);
+        assert!((estimate - 68.0).abs() < 2.0, "{estimate} mOhm");
     }
 
     #[test]

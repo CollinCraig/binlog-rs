@@ -80,6 +80,17 @@ section of a version as the notes of its GitHub Release.
 - CSV rows of a message type redefined with other columns were written
   under the first header. They are now left out and counted on standard
   error.
+- An EKF ratio of 327.68 or more wraps to a negative number in the log and
+  passed `health`. It is now unwrapped and fails.
+- A clip counter that starts again (joined logs, a damaged record) hid the
+  clips counted before. The rises are now added up.
+- One bad current sample could halve the battery resistance and turn a
+  failing pack into a pass. With only two estimates the higher one is graded,
+  so a noisy pack can read a higher resistance than before.
+- The CPU failsafe (`ERR` subsystem 19, code 1) was named
+  `FAILED_TO_INITIALISE` and graded as a warning. It is now a failsafe.
+- `health` passed vibration when every `VIBE` level was NaN. It now reports
+  `no_data`.
 
 ## [0.2.0] - 2026-12-12
 

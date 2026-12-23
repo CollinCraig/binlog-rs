@@ -209,6 +209,23 @@ pub struct EkfReport {
     pub thresholds: EkfThresholds,
 }
 
+/// Undoes the sign of an innovation ratio that overflowed its log field.
+///
+/// The ratio is a square root, so it is never negative. ArduPilot logs it
+/// as `(int16_t)(100 * ratio)`, and a ratio from 327.68 up wraps: 400
+/// reads as -255.36. Adding the range of the field gives the value back
+/// (up to 655.35; past that the field holds only the remainder). A value
+/// below that range is damage and counts as the smallest ratio that wraps.
+/// Either way it is far past the failure limit, where the negative number
+/// would have graded as a pass.
+fn unwrap_ratio(value: f64) -> f64 {
+    if value < 0.0 && value.is_finite() {
+        (value + 655.36).max(327.68)
+    } else {
+        value
+    }
+}
+
 /// Statistics of one ratio. `values` is scratch space for the percentile,
 /// shared by the four ratios so that it is allocated once.
 fn ratio_stats<'a>(
@@ -221,7 +238,7 @@ fn ratio_stats<'a>(
     let mut t_peak = 0u64;
     let mut sum = 0.0;
     for sample in samples {
-        let v = pick(sample);
+        let v = unwrap_ratio(pick(sample));
         if !v.is_finite() {
             continue;
         }
@@ -417,6 +434,12 @@ fn analyze_blocks(family: Option<EkfFamily>, cores: &[(u8, Blocks<'_>)]) -> EkfR
     }
     verdict = verdict.max(v);
 
+    let measured = |s: &&EkfSample| [s.sv, s.sp, s.sh, s.sm].iter().any(|r| r.is_finite());
+    if verdict == Verdict::Pass && !primary.iter().any(measured) {
+        verdict = Verdict::NoData;
+        reasons.push(String::from("no finite innovation ratio in the records"));
+    }
+
     EkfReport {
         verdict,
         reasons,
@@ -579,6 +602,23 @@ mod tests {
         assert_eq!(run(3.7).max_ratio, Some(3.7));
     }
 
+    /// A ratio of 327.68 or more wraps in the int16 log field and reads as
+    /// a negative number, which used to grade as a pass.
+    #[test]
+    fn a_ratio_that_overflowed_its_log_field_fails() {
+        for (logged, ratio) in [(-255.36, 400.0), (-327.68, 327.68), (-0.01, 655.35)] {
+            let mut samples: Vec<_> = (0..50).map(|i| sample(i, 0.1, Some(0))).collect();
+            samples[25].sp = logged;
+            let report = analyze(Some(EkfFamily::Xkf), &cores(&[(0, samples)]));
+            assert_eq!(report.verdict, Verdict::Fail, "{logged}");
+            assert_eq!(report.max_ratio, Some(ratio));
+        }
+        // Not a value an int16 field can hold: damage, never a pass.
+        assert_eq!(unwrap_ratio(-1e30), 327.68);
+        assert!(unwrap_ratio(f64::NAN).is_nan());
+        assert_eq!(unwrap_ratio(0.0), 0.0);
+    }
+
     #[test]
     fn fault_bits() {
         let run = |fs: u64| {
@@ -614,6 +654,13 @@ mod tests {
         // Graded: ten samples at 0.1 from core 0, then ten at 0.3 from core 1.
         assert_eq!(report.ratios.unwrap().sv.peak, 0.3);
         assert!(report.reasons[0].contains("1 primary core changes"));
+    }
+
+    #[test]
+    fn ratios_that_are_all_nan_are_not_a_pass() {
+        let samples = (0..50).map(|i| sample(i, f64::NAN, Some(0))).collect();
+        let report = analyze(Some(EkfFamily::Xkf), &cores(&[(0, samples)]));
+        assert_eq!(report.verdict, Verdict::NoData);
     }
 
     #[test]

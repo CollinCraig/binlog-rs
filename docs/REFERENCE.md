@@ -411,7 +411,10 @@ core).
 | Changes of the primary core (lane switches) | 1 | 3 |
 | Fault status `FS` | any bit of `0x7c` | any bit of `0x03` |
 
-A ratio of `1.0` is where the EKF rejects measurements. Bit 7 of `FS`
+A ratio of `1.0` is where the EKF rejects measurements. ArduPilot logs the
+ratios in an `int16_t` in hundredths, so a ratio from `327.68` up wraps to a
+negative number; such a value is unwrapped (`-255.36` is `400.00`) and fails.
+Bit 7 of `FS`
 (filter not initialized) is expected at start-up and is reported without
 affecting the verdict. The report includes peak, 95th percentile, mean, and
 peak time for each ratio, bitwise OR of `FS` and `TS`, and last/AND/OR of
@@ -435,7 +438,8 @@ Pack limits scale with cell count: a 4S LiPo warns at `4 * 8 + 4 = 36 mOhm`
 and fails at `4 * 15 + 4 = 64 mOhm`; a 4S Li-ion pack warns at 124 mOhm and
 fails at 184 mOhm.
 
-Internal resistance is the median of up to three estimators:
+Internal resistance is the median of up to three estimators (the higher one if
+only two give a value, so that one bad sample cannot halve the result):
 
 1. least-squares fit of `V = V0 - R * I - k * Q` (where `k * Q` absorbs
    discharge slope),

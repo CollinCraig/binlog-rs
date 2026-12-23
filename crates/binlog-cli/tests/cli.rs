@@ -1027,6 +1027,8 @@ fn isolated_timeline_grades() {
         (12, 2, "fail", "LOSS_OF_CONTROL"),
         (6, 1, "fail", "FAILSAFE_OCCURRED"),
         (6, 0, "pass", "FAILSAFE_RESOLVED"),
+        (19, 1, "fail", "FAILSAFE_OCCURRED"),
+        (19, 0, "pass", "FAILSAFE_RESOLVED"),
         (3, 4, "warn", "UNHEALTHY"),
         (0, 19, "warn", "LOST_GPS"),
         (0, 34, "warn", "AUTOTUNE_FAILED"),

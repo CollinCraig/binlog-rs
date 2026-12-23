@@ -300,7 +300,8 @@ pub fn error_code_name(subsystem: u64, code: u64) -> Option<&'static str> {
 }
 
 fn is_failsafe(subsystem: &str) -> bool {
-    subsystem.starts_with("FAILSAFE") || subsystem == "THRUST_LOSS_CHECK"
+    // CPU is the main loop lockup failsafe, which cuts the motors.
+    subsystem.starts_with("FAILSAFE") || matches!(subsystem, "THRUST_LOSS_CHECK" | "CPU")
 }
 
 /// The name of an `EV.Id` value (`LogEvent`).
@@ -436,6 +437,8 @@ mod tests {
 
         assert_eq!(error_code_name(6, 1), Some("FAILSAFE_OCCURRED"));
         assert_eq!(error_code_name(6, 0), Some("FAILSAFE_RESOLVED"));
+        assert_eq!(error_code_name(19, 1), Some("FAILSAFE_OCCURRED"));
+        assert_eq!(error_code_name(19, 0), Some("FAILSAFE_RESOLVED"));
         assert_eq!(error_code_name(16, 2), Some("BAD_VARIANCE"));
         assert_eq!(error_code_name(16, 0), Some("VARIANCE_CLEARED"));
         assert_eq!(error_code_name(12, 1), Some("CRASH"));

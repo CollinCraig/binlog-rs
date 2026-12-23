@@ -22,9 +22,9 @@ section of a version as the notes of its GitHub Release.
   against pymavlink 2.4.50 on a 100 MB log built from the tracked SITL
   flight, with the results in `benchmarks/pymavlink-100mb.json`.
 - `--all-fields` and `--json` options for the `throughput` example.
-- Fourteen property tests (proptest) for the parser and every command. Three
-  of them plant a fault in a healthy flight, damage the log around it, and
-  check that `health` still reports the fault.
+- Fifteen property tests (proptest) for the parser and every command. Four of
+  them plant faults in healthy flights, damage or join the logs, and check
+  that `health` still reports the faults and invents none.
 - Integration tests that run `summary`, `health`, `diff` and `export` on the
   two sample logs (`crates/binlog-cli/tests/sample_logs.rs`).
 - CI on Rust 1.85, the minimum supported version, on Windows, on macOS, and
@@ -100,7 +100,9 @@ section of a version as the notes of its GitHub Release.
   `Ratios` are now `Option<RatioStats>`.
 - In a file joined from two flights, `health` mixed the two when the clock
   started again. That hid a voltage dip or a compass problem, invented lane
-  switches, and measured the battery sag from a lower resting voltage.
+  switches, and measured the battery sag from the wrong resting voltage. A
+  flight with `BAT` or `XKF4` also hid the `CURR` or `NKF4` records of another.
+  Each flight is now graded on its own and the worst is reported.
 - The battery sag could pass when the log started in flight with a steady
   current, or when one current sample was far too high.
 - The second EKF core of old firmware (`NKF9`, `XKF9`) was not read, so a

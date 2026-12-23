@@ -193,7 +193,7 @@ Options:
   per-cell limits with the cell count fixed at 4.
 * `--cells N` overrides the cell count (CLI accepts `1` to `32`). Without
   `--cells` or a fixed-count profile, auto-detection computes
-  `ceil(max_v / 4.25 - 1e-9)` from the highest valid pack voltage (`> 0.5 V`),
+  `ceil(max_v / 4.25 - 1e-9)` from the highest valid pack voltage of the flight (`> 0.5 V`),
   clamped to `1..=64`; logs with fewer than 10 valid battery samples report
   `"verdict": "no_data"` and `"cells": null`. Because a partially charged pack
   is ambiguous (for example, 21.0 V fits both a full 5S pack and a low 6S
@@ -360,9 +360,9 @@ The four `triage` indicators are:
 
 | Triage indicator | Sources and thresholds | Limitations |
 |---|---|---|
-| Compass interference (`compass`) | Pairs primary `MAG` (`I == 0`) field magnitude with the nearest non-negative (`>= 0 A`) primary `BAT` current (`CURR` fallback) within 250 ms. Needs at least 8 pairs, current std dev >= 1 A, and finite positive mean field magnitude (otherwise `no_data`; nonfinite calculations also yield `no_data`). Warns when absolute Pearson correlation >= 0.8 and magnetic field std dev >= 5% of mean. | Correlation alone cannot establish the source of interference; negative current samples are ignored. |
+| Compass interference (`compass`) | Pairs primary `MAG` (`I == 0`) field magnitude with the nearest non-negative (`>= 0 A`) primary `BAT` current (`CURR` in a flight without `BAT`) within 250 ms. Needs at least 8 pairs, current std dev >= 1 A, and finite positive mean field magnitude (otherwise `no_data`; nonfinite calculations also yield `no_data`). Warns when absolute Pearson correlation >= 0.8 and magnetic field std dev >= 5% of mean. | Correlation alone cannot establish the source of interference; negative current samples are ignored. |
 | Error and failsafe timeline (`timeline`) | Preserves `ERR` and `EV` codes, labels, and timestamps (`time_us`), plus independent chronological `XKF4` and `NKF4` primary lane (`PI`) changes (compared within one flight; untimed `PI` observations are excluded). Fails on `FAILSAFE_OCCURRED` (including any nonzero `FAILSAFE_FENCE` breach bitmask), `CRASH`, `LOSS_OF_CONTROL`, `EV` 51 (`PARACHUTE_RELEASED`), and `EV` 54 (`MOTORS_EMERGENCY_STOPPED`). Warns on lane changes (including `EKF_PRIMARY` `ECode == 0`, a switch to core 0), `MODE_CHANGE_FAILED` (including `FLIGHT_MODE` `ECode == 0`, since `ECode` is the mode number that failed to enter), `EV` 19 (`LOST_GPS`), `EV` 34 (`AUTOTUNE_FAILED`), `EV` 59 (`ROTOR_SPEED_BELOW_CRITICAL`), and other nonzero `ERR` codes. Other `ECode == 0` entries are treated as resolved and pass. `reasons` reports the first worst triggering event (with `(+N more)` if additional triggering events exist). | Only events logged in `ERR`, `EV`, `XKF4`, or `NKF4` are represented. |
-| Voltage dips (`voltage_dips`) | Compares consecutive primary `BAT` (`CURR` fallback) voltage readings above 0.5 V strictly increasing in time and at most 1 s apart (samples <= 0.5 V are ignored as implausible, matching the battery check). Drops >= 10% warn; drops >= 20% fail (fractions within one `f32` epsilon of 10% or 20% snap to the threshold). | Pack voltage alone cannot confirm a flight-controller brownout. Because the 10%/20% thresholds are chemistry-agnostic, aggressive load steps on a Li-ion pack can pass `battery` sag limits while warning here. |
+| Voltage dips (`voltage_dips`) | Compares consecutive primary `BAT` (`CURR` in a flight without `BAT`) voltage readings above 0.5 V strictly increasing in time and at most 1 s apart (samples <= 0.5 V are ignored as implausible, matching the battery check). Drops >= 10% warn; drops >= 20% fail (fractions within one `f32` epsilon of 10% or 20% snap to the threshold). | Pack voltage alone cannot confirm a flight-controller brownout. Because the 10%/20% thresholds are chemistry-agnostic, aggressive load steps on a Li-ion pack can pass `battery` sag limits while warning here. |
 | Output saturation (`saturation`) | Graded only when the `MSG` firmware banner identifies `copter` (other or unknown vehicles report `no_data`). Inspects `RCOU` `C1` through `C4` (`Ch1` through `Ch4` in old logs) values in `800..=2200` us, counting samples with any channel >= 1950 us (`ceiling_samples`) and tracking the largest simultaneous spread (`max_spread_us`). Any ceiling hit warns. | Candidate motor channels only; interpret against the copter's actual output mapping and endpoints. |
 
 ### Vibration
@@ -404,7 +404,7 @@ rate only when fast IMU logging is enabled in `LOG_BITMASK`; the report adds a
 
 ### EKF
 
-`XKF4` (EKF3) is preferred, with `NKF4` (EKF2) as fallback. Only primary-core
+`XKF4` (EKF3) is preferred, with `NKF4` (EKF2) for a flight without it. Only primary-core
 rows are graded (`C == PI` when both columns are present, otherwise the first
 core). Old firmware without the `C` column logs its second core as `XKF9` or
 `NKF9`, which is read as core 1.
@@ -428,7 +428,7 @@ JSON and `n/a` in the text, never `0`. If that holds for all four, `ratios` and
 
 ### Battery
 
-`BAT` instance 0 is preferred, with `CURR` as fallback (legacy integer
+`BAT` instance 0 is preferred, with `CURR` for a flight without it (legacy integer
 volt/amp fields are automatically scaled by 0.01).
 
 | Limit | `lipo` | `liion` |
@@ -452,9 +452,13 @@ only two give a value, so that one bad sample cannot halve the result):
 2. median `dV / dI` across load steps of at least 2 A within 0.5 s,
 3. slope of mean voltage across eight current bins.
 
-It is reported alongside the autopilot's `BAT.Res` only when current span
-(97.5th minus 2.5th percentile) is at least 3 A, tagged with quality `good`,
-`fair`, or `poor`.
+A single current sample more than twice as high as every other one is taken
+as corrupt: it stays in `peak_a` but does not enter the resistance, the charge
+or the resting voltage.
+
+The resistance is reported alongside the autopilot's `BAT.Res` only when the
+current span (97.5th minus 2.5th percentile, without the highest and the
+lowest sample) is at least 3 A, tagged with quality `good`, `fair`, or `poor`.
 
 ## JSON output
 
@@ -673,8 +677,13 @@ Notes for consumers:
   time of the timestamped record before it. In the `GPS` messages of old logs
   `TimeMS` is the time of the GPS week, so their `T` column is read instead.
 * In a file joined from two flights the clock starts again. A step back of
-  more than 1 s begins a new flight, and voltage dips, compass pairs and lane
-  changes are only looked for within one flight.
+  more than 1 s begins a new flight, unless the clock returns within a few
+  records, which means damaged timestamps. The EKF, battery, compass and
+  voltage dip checks look at each flight on its own, and `health` reports the
+  worst. `lane_switches` is that of the flight with the most, and the
+  `battery` figures are those of the worst flight, with a line in `notes`. A
+  flight that starts at a later boot time than the one before it ended cannot
+  be told apart from a gap.
 * Non-finite samples (NaN, infinity) are left out of the vibration and
   battery statistics; a gap in the current or in the charge counter holds
   the last valid value.
@@ -949,8 +958,8 @@ parser's bounds checks:
   plus 10,000 out-of-range ones, whatever the size of the log. EKF
   samples are collected in fixed-size blocks, so memory stays bounded by the
   series `health` needs. A crafted log of millions of 7-byte `XKF4` records
-  still costs about 15 times its size (80 bytes of exact state per sample),
-  and one of 4-byte `BAT` records about 27 times; real `XKF4` and `BAT`
+  still costs about 17 times its size (80 bytes of exact state per sample),
+  and one of tiny `BAT` records up to about 36 times; real `XKF4` and `BAT`
   records are about 44 bytes.
 * Counters derived from log values (for example the clip count summed over
   IMUs) saturate instead of wrapping, so an absurd value cannot turn a
@@ -1046,13 +1055,15 @@ spliced and padded, and check that:
 * every report serialises to JSON that parses, every CSV row is as wide as
   its header, and a log never regresses against itself.
 
-Three more (`crates/binlog-cli/tests/verdicts.rs`) check the verdicts. Each
-case plants one fault in a healthy flight (a vibration level, clipping, an EKF
+Four more (`crates/binlog-cli/tests/verdicts.rs`) check the verdicts. Most
+cases plant one fault in a healthy flight (a vibration level, clipping, an EKF
 ratio or fault bit, a low cell, a voltage dip, a crash, an emergency stop,
-motor saturation) and checks that `health` still reports it when records of
+motor saturation) and check that `health` still reports it when records of
 NaN sit next to it, when its own timestamp is wrong, when the log is cut
 after it, and when a healthy flight with its own clock is joined on. Junk
-between records changes no finding.
+between records changes no finding. Two joined flights that differ in EKF
+cores, battery message, charge and compass response grade exactly as the worse
+of the two.
 
 They live in the CLI crate so that `binlog-core` keeps an empty dependency
 list, dev-dependencies included; CI checks that with `cargo tree`. For a

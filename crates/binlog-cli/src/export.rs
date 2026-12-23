@@ -121,7 +121,9 @@ impl ExportOutcome {
 /// in every row and keeps them all.
 ///
 /// JSON Lines: one object per record with a `"type"` key followed by the
-/// columns. Arrays are JSON arrays and non-finite floats are `null`.
+/// columns. Arrays are JSON arrays and non-finite floats are `null`. Keys
+/// are unique: a column that repeats a name, or is itself named `type`,
+/// gets a number, as in `type_2`.
 /// Records appear in log order, so several types interleave by time.
 ///
 /// Binary data: `FILE.Data` holds a 64 byte chunk of a logged file and may
@@ -158,12 +160,15 @@ pub fn export_with_options<W: Write>(
     let mut wanted: Vec<u32> = Vec::new();
     // Format string and column list the CSV header was written for.
     let mut header: Option<(String, String)> = None;
+    // JSON Lines: the keys of each wanted layout, by layout serial.
+    let mut keys: Vec<Vec<String>> = Vec::new();
     let mut layout_mismatch_rows = 0u64;
     let mut reader = Reader::new(data);
     while let Some(record) = reader.next_record() {
         let slot = record.format().serial() as usize;
         if slot >= wanted.len() {
             wanted.resize(slot + 1, 0);
+            keys.resize(slot + 1, Vec::new());
         }
         if wanted[slot] == 0 {
             let def = record.format();
@@ -177,6 +182,9 @@ pub fn export_with_options<W: Write>(
                 }
                 (Some(index), _) => index as u32 + 2,
             };
+            if position.is_some() && format == ExportFormat::Jsonl {
+                keys[slot] = json_keys(def);
+            }
         }
         if wanted[slot] < 2 {
             continue;
@@ -195,7 +203,7 @@ pub fn export_with_options<W: Write>(
                 }
                 write_csv_row(out, &record, raw)?;
             }
-            ExportFormat::Jsonl => write_json_row(out, &record)?,
+            ExportFormat::Jsonl => write_json_row(out, &record, &keys[slot])?,
         }
         rows[index] += 1;
     }
@@ -217,6 +225,26 @@ fn column_name(def: &FormatDef, index: usize) -> String {
         Some(name) if !name.is_empty() => name.to_owned(),
         _ => format!("field{index}"),
     }
+}
+
+/// The JSON keys of the columns of a layout. A parser keeps one value per
+/// key, so a name that is already taken gets a number.
+fn json_keys(def: &FormatDef) -> Vec<String> {
+    let names: Vec<String> = (0..def.fields().len())
+        .map(|index| column_name(def, index))
+        .collect();
+    let mut keys = vec![String::from("type")];
+    for name in &names {
+        let mut key = name.clone();
+        let mut number = 2;
+        while keys.contains(&key) || (key != *name && names.contains(&key)) {
+            key = format!("{name}_{number}");
+            number += 1;
+        }
+        keys.push(key);
+    }
+    keys.remove(0);
+    keys
 }
 
 fn write_csv_header<W: Write>(out: &mut W, def: &FormatDef, raw: bool) -> io::Result<()> {
@@ -270,6 +298,8 @@ fn write_csv_row<W: Write>(out: &mut W, record: &Record<'_, '_>, raw: bool) -> i
             Some(Value::UInt(v)) => write_u64(out, v)?,
             Some(Value::F32(v)) => write!(out, "{v}")?,
             Some(Value::F64(v)) => write!(out, "{v}")?,
+            // An empty line is not a row to most CSV readers.
+            Some(Value::Str("")) if record.len() == 1 => out.write_all(b"\"\"")?,
             Some(Value::Str(s)) => write_csv_text(out, s, raw)?,
             Some(Value::Bytes(b)) => write_csv_text(out, &latin1(b), raw)?,
             Some(Value::I16Array(array)) => {
@@ -319,18 +349,17 @@ fn write_csv_text<W: Write>(out: &mut W, text: &str, raw: bool) -> io::Result<()
     out.write_all(b"\"")
 }
 
-fn write_json_row<W: Write>(out: &mut W, record: &Record<'_, '_>) -> io::Result<()> {
+fn write_json_row<W: Write>(
+    out: &mut W,
+    record: &Record<'_, '_>,
+    keys: &[String],
+) -> io::Result<()> {
     out.write_all(b"{\"type\":")?;
     write_json_string(out, record.name())?;
-    let def = record.format();
     let binary = is_binary_message(record);
-    for (index, (field, value)) in record.values().enumerate() {
+    for (index, ((field, value), key)) in record.values().zip(keys).enumerate() {
         out.write_all(b",")?;
-        if field.name().is_empty() {
-            write_json_string(out, &column_name(def, index))?;
-        } else {
-            write_json_string(out, field.name())?;
-        }
+        write_json_string(out, key)?;
         out.write_all(b":")?;
         if is_binary_column(binary, field) {
             match record.raw_field(index) {
@@ -620,6 +649,38 @@ mod tests {
         assert_eq!(array["Data"].as_array().unwrap().len(), 32);
         assert_eq!(array["Data"][1], -2);
         assert_eq!(array["field2"], -5);
+    }
+
+    /// A script can log a column named `type` or use a name twice. The
+    /// row then had the same key twice, and a JSON parser dropped a value.
+    #[test]
+    fn jsonl_keys_are_unique() {
+        let mut log = LogBuilder::new();
+        log.add_format(10, "SCR", "BBBBB", "type,A,A,A_2,").unwrap();
+        let row: Vec<Val<'_>> = (1..=5).map(Val::UInt).collect();
+        log.add_record(10, &row).unwrap();
+        let bytes = log.finish();
+        let mut out = Vec::new();
+        export(&bytes, &["SCR".to_owned()], ExportFormat::Jsonl, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"type\":\"SCR\",\"type_2\":1,\"A\":2,\"A_3\":3,\"A_2\":4,\"field4\":5}\n"
+        );
+    }
+
+    /// Old logs have a `MSG` with one column. An empty text was written as
+    /// an empty line, which CSV readers skip.
+    #[test]
+    fn csv_row_of_one_empty_cell_is_not_a_blank_line() {
+        let mut log = LogBuilder::new();
+        log.add_format(10, "MSG", "Z", "Message").unwrap();
+        for text in ["a", "", "b"] {
+            log.add_record(10, &[Val::Str(text)]).unwrap();
+        }
+        let bytes = log.finish();
+        let mut out = Vec::new();
+        export(&bytes, &["MSG".to_owned()], ExportFormat::Csv, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "Message\na\n\"\"\nb\n");
     }
 
     #[test]

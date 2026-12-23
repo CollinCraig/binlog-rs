@@ -728,6 +728,52 @@ fn usage_errors_and_missing_files() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+/// An argument that is not valid Unicode, such as a file name in an old
+/// encoding, used to panic with exit code 101.
+#[cfg(any(windows, unix))]
+#[test]
+fn arguments_that_are_not_unicode_are_a_usage_error() {
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(b"caf\xe9.bin".to_vec())
+    };
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0x63, 0xd800, 0x2e])
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_binlog"))
+        .arg("summary")
+        .arg(name)
+        .output()
+        .expect("run binlog");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert!(stderr(&output).contains("not valid Unicode"));
+}
+
+/// The null device has no file information on Windows, which failed the
+/// export with "cannot create NUL".
+#[cfg(any(windows, unix))]
+#[test]
+fn export_to_the_null_device() {
+    let log = TempFile::new("null.bin", &flight_log());
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let output = binlog(&[
+        "export",
+        log.path(),
+        "--type",
+        "BAT",
+        "--format",
+        "csv",
+        "--output",
+        null,
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("wrote 200 records"));
+}
+
 #[test]
 fn crash_logs_are_reported_not_fatal() {
     let clean = flight_log();

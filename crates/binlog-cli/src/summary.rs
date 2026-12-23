@@ -350,7 +350,8 @@ pub fn scan(data: &[u8], path: &str) -> Scan {
     let mut unlisted = UnlistedCounts::default();
     let mut counts = EventCounts::default();
     let mut parm_total = 0u64;
-    let mut parms: HashMap<&[u8], f64> = HashMap::new();
+    // Last value of each name, with the number of the record that set it.
+    let mut parms: HashMap<&[u8], (u64, f64)> = HashMap::new();
     let mut firmware: Option<String> = None;
     let mut vehicle: Option<Vehicle> = None;
     // Timestamp of the latest record that carries one. Old logs write
@@ -406,7 +407,8 @@ pub fn scan(data: &[u8], path: &str) -> Scan {
                 // The name is a slice of the log buffer: nothing is copied.
                 if let Some(name) = record.bytes(name) {
                     let value = value.and_then(|v| record.value(v));
-                    parms.insert(name, value.and_then(parameter_value).unwrap_or(f64::NAN));
+                    let value = value.and_then(parameter_value).unwrap_or(f64::NAN);
+                    parms.insert(name, (parm_total, value));
                 }
             }
             Kind::Msg { text } => {
@@ -439,9 +441,13 @@ pub fn scan(data: &[u8], path: &str) -> Scan {
     messages.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
 
     let unique = parms.len() as u64;
+    // Damaged names that are not UTF-8 can become equal here. In log order
+    // the last one logged wins; the order of a hash map changes every run.
+    let mut parms: Vec<(&[u8], (u64, f64))> = parms.into_iter().collect();
+    parms.sort_unstable_by_key(|(_, (record, _))| *record);
     let parameters: BTreeMap<String, f64> = parms
         .into_iter()
-        .map(|(name, value)| (String::from_utf8_lossy(name).into_owned(), value))
+        .map(|(name, (_, value))| (String::from_utf8_lossy(name).into_owned(), value))
         .collect();
 
     let start = time.first().unwrap_or(0);
@@ -901,6 +907,58 @@ mod tests {
         assert_eq!(values, [("A", 3.0), ("B", 4.0), ("C", 2.0)]);
         assert_eq!(scan.report.parameters.unique, 3);
         assert_eq!(scan.report.parameters.total, 5);
+    }
+
+    /// Names that differ only in bytes that are not UTF-8 read as the same
+    /// text. Which value was kept used to change from run to run.
+    #[test]
+    fn parameter_names_that_collide_keep_the_last_logged_value() {
+        let mut log = LogBuilder::new();
+        log.add_format(14, "PARM", "QNf", "TimeUS,Name,Value")
+            .unwrap();
+        for byte in 0x80..=0xffu8 {
+            let name = [b'A', byte, b'B'];
+            let value = Val::Float(f64::from(byte));
+            log.add_record(14, &[Val::UInt(1), Val::Bytes(&name), value])
+                .unwrap();
+        }
+        let scan = scan(&log.finish(), "damaged.bin");
+        let values: Vec<(&str, f64)> = scan
+            .parameters
+            .iter()
+            .map(|(name, value)| (name.as_str(), *value))
+            .collect();
+        assert_eq!(values, [("A\u{fffd}B", 255.0)]);
+    }
+
+    /// The GPS message of old logs has the time of the GPS week in `TimeMS`
+    /// and the boot time in `T`. Taken as boot time it made a flight of
+    /// seconds last for days.
+    #[test]
+    fn old_gps_week_time_is_not_boot_time() {
+        for (columns, last) in [
+            ("Status,TimeMS,Week,NSats,T", 12_000_000),
+            ("Status,TimeMS,Week,NSats,X", 11_000_000),
+        ] {
+            let mut log = LogBuilder::new();
+            log.add_format(10, "ATT", "Ic", "TimeMS,Roll").unwrap();
+            log.add_format(11, "GPS", "BIHBI", columns).unwrap();
+            for t in [10_000u64, 11_000] {
+                log.add_record(10, &[Val::UInt(t), Val::Float(1.0)])
+                    .unwrap();
+                let row = [
+                    Val::UInt(3),
+                    Val::UInt(400_000_000 + t),
+                    Val::UInt(1800),
+                    Val::UInt(9),
+                    Val::UInt(t + 1_000),
+                ];
+                log.add_record(11, &row).unwrap();
+            }
+            let time = summarize(&log.finish(), "old.bin").time;
+            assert_eq!(time.first_time_us, Some(10_000_000), "{columns}");
+            assert_eq!(time.last_time_us, Some(last), "{columns}");
+        }
     }
 
     #[test]

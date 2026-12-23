@@ -277,12 +277,15 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
             let Some(types) = types else {
                 return usage("export needs --type <TYPE[,TYPE...]>");
             };
-            let types: Vec<String> = types
-                .split(',')
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(str::to_owned)
-                .collect();
+            // A type given twice is one type. Its second entry would match
+            // no records and draw a false "no records" warning.
+            let mut unique: Vec<String> = Vec::new();
+            for name in types.split(',').map(str::trim) {
+                if !name.is_empty() && !unique.iter().any(|t| t == name) {
+                    unique.push(name.to_owned());
+                }
+            }
+            let types = unique;
             if types.is_empty() {
                 return usage("--type needs at least one message type");
             }
@@ -349,7 +352,14 @@ fn open_export_output(_input: &File, path: &str) -> io::Result<Option<File>> {
             .create(true)
             .truncate(false)
             .open(path)?;
-        let dest = output.metadata()?;
+        let dest = output.metadata();
+        // ERROR_INVALID_FUNCTION: a device such as NUL, which has no file
+        // information and nothing to truncate.
+        #[cfg(windows)]
+        if matches!(&dest, Err(err) if err.raw_os_error() == Some(1)) {
+            return Ok(Some(output));
+        }
+        let dest = dest?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -739,6 +749,14 @@ mod tests {
                 output: Some("out.jsonl".into())
             })
         );
+        // A repeated type counts once, also for the one type of a CSV.
+        let Ok(Command::Export { types, .. }) =
+            parse_line("export f.bin --type BAT,IMU,BAT --format jsonl")
+        else {
+            panic!("expected an export command");
+        };
+        assert_eq!(types, ["BAT", "IMU"]);
+        assert!(parse_line("export f.bin --type BAT,BAT --format csv").is_ok());
         let err = parse_line("export f.bin --type IMU,BAT --format csv").unwrap_err();
         assert!(err.0.contains("exactly one message type"), "{err}");
         assert!(parse_line("export f.bin --format csv")

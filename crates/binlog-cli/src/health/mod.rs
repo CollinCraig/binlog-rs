@@ -102,6 +102,61 @@ pub struct HealthReport {
     pub triage: triage::Report,
 }
 
+/// A timestamp this far behind the one before it is a clock that started
+/// again, not a record slightly out of order.
+const CLOCK_RESTART_US: u64 = 1_000_000;
+
+/// Numbers the flights of a log by their clock.
+///
+/// Timestamps count from boot, so in a file joined from two flights they
+/// start again. Sorted by time alone the flights interleave, and a sample is
+/// compared with one from the other flight. Series are sorted by flight and
+/// then by time instead.
+///
+/// If the stamp after a jump is back where the clock was before it, the one
+/// in between was damaged and the flight goes on.
+#[derive(Debug, Default)]
+struct FlightClock {
+    flight: u32,
+    last_us: Option<u64>,
+    /// Flight and time before a jump, until the next stamp settles it.
+    before_jump: Option<(u32, u64)>,
+    restarts: u32,
+}
+
+impl FlightClock {
+    /// The flight of the next record, in log order.
+    fn flight_at(&mut self, time_us: u64) -> u32 {
+        let near = |stamp: u64| stamp.abs_diff(time_us) <= CLOCK_RESTART_US;
+        let before = self.before_jump.take();
+        if let Some(last) = self.last_us.filter(|last| !near(*last)) {
+            if let Some((flight, _)) = before.filter(|(_, stamp)| near(*stamp)) {
+                self.flight = flight;
+            } else {
+                self.before_jump = Some((self.flight, last));
+                if time_us < last {
+                    self.restarts = self.restarts.wrapping_add(1);
+                    self.flight = self.restarts;
+                }
+            }
+        }
+        self.last_us = Some(time_us);
+        self.flight
+    }
+}
+
+/// Holds a finite value within the range of an `f32`, the type ArduPilot
+/// logs. A larger one is only possible in a double column of a crafted log.
+/// It overflowed the sums into infinity (null in the JSON), and as an
+/// accelerometer sample it became an infinity that was left out.
+fn within_f32(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(f64::from(f32::MIN), f64::from(f32::MAX))
+    } else {
+        value
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Instance {
     Field(usize),
@@ -197,10 +252,10 @@ impl Plan {
                 axes,
             })
         };
-        let ekf = |family: EkfFamily| {
+        let ekf = |family: EkfFamily, fixed: u8| {
             Some(Kind::Ekf {
                 family,
-                core: instance(&["C"], 0),
+                core: instance(&["C"], fixed),
                 ratios: [index("SV")?, index("SP")?, index("SH")?, index("SM")?],
                 fs: index("FS"),
                 ts: index("TS"),
@@ -239,8 +294,11 @@ impl Plan {
             "ACC" | "ACC1" => accel("ACC", 0),
             "ACC2" => accel("ACC", 1),
             "ACC3" => accel("ACC", 2),
-            "XKF4" => ekf(EkfFamily::Xkf),
-            "NKF4" => ekf(EkfFamily::Nkf),
+            "XKF4" => ekf(EkfFamily::Xkf, 0),
+            "NKF4" => ekf(EkfFamily::Nkf, 0),
+            // Before the `C` column, the second core had its own message.
+            "XKF9" => ekf(EkfFamily::Xkf, 1),
+            "NKF9" => ekf(EkfFamily::Nkf, 1),
             "BAT" => bat(true, 0),
             "BAT2" => bat(true, 1),
             "CURR" => bat(false, 0),
@@ -285,8 +343,8 @@ fn collect(reader: &mut Reader<'_>) -> Collected {
         }
         out.triage.observe(&record, stamp);
         let stamp = stamp.unwrap_or(0);
-        let float = |index: usize| record.f64(index).unwrap_or(f64::NAN);
-        let optional = |index: Option<usize>| index.and_then(|i| record.f64(i)).unwrap_or(f64::NAN);
+        let float = |index: usize| record.f64(index).map_or(f64::NAN, within_f32);
+        let optional = |index: Option<usize>| index.map_or(f64::NAN, float);
         match plan.kind {
             Kind::Other => {}
             Kind::Msg { text } => {
@@ -1030,6 +1088,85 @@ mod tests {
         assert_eq!(b.consumed_mah, Some(499.0));
         // Timestamps in milliseconds were converted.
         assert!((report.flight.duration_s.unwrap() - 9.98).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flight_clock_tells_a_restart_from_disorder_and_damage() {
+        let flights = |stamps: &[u64]| -> Vec<u32> {
+            let mut clock = FlightClock::default();
+            stamps.iter().map(|t| clock.flight_at(*t)).collect()
+        };
+        let s = 1_000_000;
+        // Slightly out of order, and a gap: one flight.
+        assert_eq!(flights(&[5 * s, 5 * s + 9, 5 * s, 4 * s, 90 * s]), [0; 5]);
+        // The clock starts again, twice.
+        assert_eq!(
+            flights(&[8 * s, 9 * s, s, 2 * s, 3 * s, 0, s]),
+            [0, 0, 1, 1, 1, 2, 2]
+        );
+        // One damaged stamp, low or high, does not end the flight.
+        assert_eq!(flights(&[8 * s, 0, 8 * s + 9, 9 * s]), [0, 1, 0, 0]);
+        assert_eq!(flights(&[8 * s, u64::MAX, 8 * s + 9, 9 * s]), [0; 4]);
+    }
+
+    /// Until the `C` column, firmware wrote the second core as `NKF9` and
+    /// `XKF9`. A failing primary core 1 passed, because core 0 was graded.
+    #[test]
+    fn the_second_core_of_old_firmware_is_graded() {
+        for (first, second) in [("NKF4", "NKF9"), ("XKF4", "XKF9")] {
+            let mut log = LogBuilder::new();
+            for (id, name) in [(1, first), (2, second)] {
+                log.add_format(id, name, "QccccHBHb", "TimeUS,SV,SP,SH,SM,FS,TS,SS,PI")
+                    .unwrap();
+            }
+            for i in 0..50u64 {
+                for (id, sv) in [(1, 0.1), (2, 3.0)] {
+                    let mut row = vec![Val::UInt(i * 100_000), Val::Float(sv)];
+                    row.extend([Val::Float(0.1); 3]);
+                    row.extend([Val::UInt(0), Val::UInt(0), Val::UInt(1), Val::Int(1)]);
+                    log.add_record(id, &row).unwrap();
+                }
+            }
+            let ekf = analyze(&log.finish(), "old.bin", &HealthOptions::default()).ekf;
+            assert_eq!(ekf.verdict, Verdict::Fail, "{second}");
+            assert_eq!(ekf.source, Some(first));
+            assert_eq!(ekf.selection, Some("primary_core"));
+            assert_eq!(ekf.max_ratio, Some(3.0));
+            assert_eq!(ekf.cores.len(), 2);
+        }
+    }
+
+    /// Doubles past the range of an `f32` were infinite as accelerometer
+    /// samples and left out, a pass, and overflowed the `VIBE` RMS.
+    #[test]
+    fn doubles_past_the_f32_range_are_graded() {
+        let mut log = LogBuilder::new();
+        log.add_format(1, "IMU", "Qddd", "TimeUS,AccX,AccY,AccZ")
+            .unwrap();
+        log.add_format(2, "VIBE", "Qddd", "TimeUS,VibeX,VibeY,VibeZ")
+            .unwrap();
+        for i in 0..4000u64 {
+            let x = if i % 2 == 0 { 1e39 } else { -1e39 };
+            let row = [x, 0.0, -9.8].map(Val::Float);
+            log.add_record(1, &[&[Val::UInt(i * 2500)][..], &row[..]].concat())
+                .unwrap();
+        }
+        let imu_only = log.clone().finish();
+        let report = analyze(&imu_only, "f.bin", &HealthOptions::default());
+        assert_eq!(report.verdicts.vibration, Verdict::Fail);
+
+        for i in 0..20u64 {
+            let row = [1.7e308, 1.0, 1.0].map(Val::Float);
+            log.add_record(2, &[&[Val::UInt(i * 100_000)][..], &row[..]].concat())
+                .unwrap();
+        }
+        let report = analyze(&log.finish(), "f.bin", &HealthOptions::default());
+        assert_eq!(report.verdicts.vibration, Verdict::Fail);
+        let x = report.vibration.vibe[0].x;
+        assert!(
+            x.mean.is_finite() && x.rms.is_finite() && x.peak.is_finite(),
+            "{x:?}"
+        );
     }
 
     #[test]

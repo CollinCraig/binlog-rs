@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use super::FlightClock;
 use crate::common::{percentile, round_to, Limit, Verdict};
 
 /// Innovation test ratio. 1.0 is the point where the EKF rejects the
@@ -315,6 +316,29 @@ fn flags<'a>(samples: impl Iterator<Item = &'a EkfSample>) -> StatusFlags {
     out
 }
 
+/// Changes of the primary core, from the `PI` of every record.
+///
+/// The records of the primary core alone are not enough: when the core that
+/// takes over is not in the log, they just stop. Records are compared within
+/// one flight, so two joined flights on different lanes are not a change.
+fn lane_switches(cores: &[(u8, Blocks<'_>)]) -> u64 {
+    let mut lanes: Vec<(u32, u64, i64)> = Vec::new();
+    for (_, blocks) in cores {
+        let mut clock = FlightClock::default();
+        for sample in blocks.iter().flatten() {
+            let flight = clock.flight_at(sample.t_us);
+            if let Some(lane) = sample.pi.filter(|lane| *lane >= 0) {
+                lanes.push((flight, sample.t_us, lane));
+            }
+        }
+    }
+    lanes.sort_by_key(|row| (row.0, row.1));
+    lanes
+        .windows(2)
+        .filter(|w| w[0].0 == w[1].0 && w[0].2 != w[1].2)
+        .count() as u64
+}
+
 /// Builds the estimator section from the collected samples.
 pub fn analyze(family: Option<EkfFamily>, cores: &EkfCores) -> EkfReport {
     let cores: Vec<(u8, Blocks<'_>)> = cores
@@ -373,6 +397,8 @@ fn analyze_blocks(family: Option<EkfFamily>, cores: &[(u8, Blocks<'_>)]) -> EkfR
         })
         .collect();
 
+    let lane_switches = lane_switches(cores);
+
     // Grade the records written by whichever core was primary at the time.
     // References, not copies: 8 bytes per sample instead of 80.
     let mut primary: Vec<&EkfSample> = cores
@@ -395,10 +421,6 @@ fn analyze_blocks(family: Option<EkfFamily>, cores: &[(u8, Blocks<'_>)]) -> EkfR
         primary.sort_by_key(|s| s.t_us);
         "primary_core"
     };
-    let lane_switches = primary
-        .windows(2)
-        .filter(|w| w[0].pi.is_some() && w[1].pi.is_some() && w[0].pi != w[1].pi)
-        .count() as u64;
 
     let graded = ratios(primary.iter().copied(), primary.len());
     let graded_flags = flags(primary.iter().copied());
@@ -664,6 +686,36 @@ mod tests {
         // Graded: ten samples at 0.1 from core 0, then ten at 0.3 from core 1.
         assert_eq!(report.ratios.unwrap().sv.unwrap().peak, 0.3);
         assert!(report.reasons[0].contains("1 primary core changes"));
+    }
+
+    /// Only the records of the primary core used to be compared, so a switch
+    /// to a core that is not in the log was no switch at all.
+    #[test]
+    fn a_switch_to_a_core_without_records_counts() {
+        let samples: Vec<_> = (0..40)
+            .map(|i| sample(i, 0.1, Some((i / 10 % 2) as i64)))
+            .collect();
+        let report = analyze(Some(EkfFamily::Nkf), &cores(&[(0, samples)]));
+        assert_eq!(report.lane_switches, 3);
+        assert_eq!(report.verdict, Verdict::Fail);
+    }
+
+    /// Sorted by time alone, two joined flights on different lanes took
+    /// turns and counted a switch at nearly every record.
+    #[test]
+    fn joined_flights_on_different_lanes_are_no_switch() {
+        let flights = || {
+            [0, 1]
+                .into_iter()
+                .flat_map(|lane| (0..80).map(move |i| sample(i, 0.1, Some(lane))))
+                .collect::<Vec<_>>()
+        };
+        let report = analyze(
+            Some(EkfFamily::Xkf),
+            &cores(&[(0, flights()), (1, flights())]),
+        );
+        assert_eq!(report.lane_switches, 0);
+        assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.reasons);
     }
 
     #[test]

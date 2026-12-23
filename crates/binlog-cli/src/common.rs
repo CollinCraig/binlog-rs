@@ -204,13 +204,20 @@ pub struct TimeField {
 
 impl TimeField {
     /// Finds the timestamp column of a layout.
+    ///
+    /// In the `GPS` and `GPS2` messages of old logs `TimeMS` is the time of
+    /// the GPS week, next to a `Week` column, and `T` is the time since
+    /// boot that `TimeMS` holds everywhere else.
     pub fn find(format: &FormatDef) -> Option<Self> {
         if let Some(index) = format.field_index("TimeUS") {
             return Some(Self { index, scale: 1 });
         }
-        format
-            .field_index("TimeMS")
-            .map(|index| Self { index, scale: 1000 })
+        let millis = format.field_index("TimeMS")?;
+        let index = match format.field_index("Week") {
+            Some(_) => format.field_index("T")?,
+            None => millis,
+        };
+        Some(Self { index, scale: 1000 })
     }
 
     /// Reads the timestamp of a record in microseconds.
@@ -221,13 +228,17 @@ impl TimeField {
 }
 
 /// Rounds to `digits` decimal places. Reports round their numbers so the
-/// JSON stays readable and stable; non-finite values pass through.
+/// JSON stays readable and stable; non-finite values pass through, and so
+/// do values too large to scale.
 pub fn round_to(value: f64, digits: i32) -> f64 {
     if !value.is_finite() {
         return value;
     }
     let factor = 10f64.powi(digits);
     let rounded = (value * factor).round() / factor;
+    if !rounded.is_finite() {
+        return value;
+    }
     // Avoid "-0.0" in the output.
     if rounded == 0.0 {
         0.0
@@ -362,6 +373,10 @@ mod tests {
         assert_eq!(round_to(-0.0001, 2), 0.0);
         assert!(round_to(-0.0001, 2).is_sign_positive());
         assert!(round_to(f64::NAN, 2).is_nan());
+        // Scaling overflows here; the result used to be infinity, which is
+        // null in JSON.
+        assert_eq!(round_to(1e305, 4), 1e305);
+        assert_eq!(round_to(-f64::MAX, 6), -f64::MAX);
         assert_eq!(round_opt(Some(f64::INFINITY), 2), None);
         assert_eq!(round_opt(Some(2.005), 1), Some(2.0));
         assert_eq!(round_opt(None, 1), None);

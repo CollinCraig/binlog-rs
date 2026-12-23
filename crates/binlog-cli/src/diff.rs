@@ -11,8 +11,9 @@
 //! * a subsystem verdict that got worse (`pass` to `warn`, `warn` to `fail`),
 //! * a graded metric that moved in its bad direction by more than the
 //!   allowance (see [`MetricDiff::allowed_delta`]),
-//! * an error (`ERR` record with a non-zero code) that occurs more often in
-//!   the candidate than in the baseline.
+//! * an error (`ERR` record that is not a "resolved" one, see
+//!   [`is_error_resolved`]) that occurs more often in the candidate than in
+//!   the baseline.
 //!
 //! Error, mode and event counts cover every record of both logs, not just
 //! the entries `summary` lists (see [`summary::EventCounts`]).
@@ -33,7 +34,7 @@ use crate::common::{
 };
 use crate::health::vibration::PeakReport;
 use crate::health::{self, HealthOptions, HealthReport, Verdicts};
-use crate::names::{error_code_name, error_subsystem_name, event_name, Vehicle};
+use crate::names::{error_code_name, error_subsystem_name, event_name, is_error_resolved, Vehicle};
 use crate::summary::{self, EventCounts, Scan, Tally};
 
 /// Relative change a metric may show between two flights before it counts,
@@ -218,7 +219,9 @@ pub struct ErrorDiff {
     pub subsystem: u64,
     /// Subsystem name.
     pub subsystem_name: Option<&'static str>,
-    /// Error code. Code 0 means "error resolved" and is never a regression.
+    /// Error code. Code 0 means "error resolved" and is never a regression,
+    /// except for `FLIGHT_MODE` and `EKF_PRIMARY`, where it is the number of
+    /// a mode or a core.
     pub code: u64,
     /// Meaning of the code for this subsystem.
     pub code_name: Option<&'static str>,
@@ -571,13 +574,16 @@ pub fn compare_metric(
     if !delta.is_finite() || !allowed.is_finite() {
         return out;
     }
-    out.delta = Some(round_to(delta, 6));
+    // Compared as reported. Unrounded, 0.2 - 0.15 is more than 0.05, and a
+    // change of exactly the allowance would count.
+    let (moved, allowed) = (round_to(delta, 6), round_to(allowed, 6));
+    out.delta = Some(moved);
     out.delta_pct = (b != 0.0)
         .then(|| 100.0 * delta / b.abs())
         .filter(|pct| pct.is_finite())
         .map(|pct| round_to(pct, 2));
-    out.allowed_delta = Some(round_to(allowed, 6));
-    out.status = if delta.abs() <= allowed {
+    out.allowed_delta = Some(allowed);
+    out.status = if moved.abs() <= allowed {
         Status::Unchanged
     } else {
         match (direction, delta > 0.0) {
@@ -836,7 +842,7 @@ fn build(b: &Side, c: &Side, tolerance_pct: f64) -> DiffReport {
         })
         .collect();
     for e in &errors {
-        if e.code != 0 && e.candidate > e.baseline {
+        if !is_error_resolved(e.subsystem, e.code) && e.candidate > e.baseline {
             let subsystem = e.subsystem_name.unwrap_or("subsystem");
             let code = e.code_name.map_or(String::new(), |name| format!(" {name}"));
             regressions.push(format!(
@@ -1363,6 +1369,39 @@ mod tests {
             Some(100.6),
         );
         assert_eq!(m.status, Status::Regressed);
+    }
+
+    /// A change of exactly the allowance is unchanged. Binary fractions put
+    /// some of these a hair above it, and `diff` exited with 3.
+    #[test]
+    fn a_change_of_exactly_the_allowance_is_unchanged() {
+        use Direction::{HigherIsWorse, LowerIsWorse};
+        for (direction, floor, tolerance, b, c) in [
+            (HigherIsWorse, 0.05, Some(25.0), 0.15, 0.2),
+            (HigherIsWorse, 0.05, Some(25.0), 1.2, 1.5),
+            (LowerIsWorse, 0.15, None, 3.7, 3.55),
+        ] {
+            let compare =
+                |c| compare_metric("m", "u", direction, floor, tolerance, Some(b), Some(c));
+            assert_eq!(compare(c).status, Status::Unchanged, "{b} {c}");
+            let past = c + (c - b).signum() * 0.001;
+            assert_eq!(compare(past).status, Status::Regressed, "{b} {past}");
+        }
+    }
+
+    /// The code of a `FLIGHT_MODE` error is a mode number, so code 0 is a
+    /// failure to enter mode 0 and not a resolved error.
+    #[test]
+    fn a_failed_change_to_mode_zero_is_a_regression() {
+        let candidate = Flight {
+            errors: vec![(10, 0), (6, 0)],
+            ..Flight::default()
+        };
+        let report = diff(&Flight::default(), &candidate);
+        assert_eq!(
+            report.regressions,
+            ["error FLIGHT_MODE (10) code 0 MODE_CHANGE_FAILED: 0 -> 1 occurrences"]
+        );
     }
 
     #[test]

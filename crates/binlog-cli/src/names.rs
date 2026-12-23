@@ -283,6 +283,9 @@ pub fn error_code_name(subsystem: u64, code: u64) -> Option<&'static str> {
         ("BARO", 2) => Some("BARO_GLITCH"),
         ("BARO", 3) => Some("BAD_DEPTH"),
         ("GPS", 2) => Some("GPS_GLITCH"),
+        ("FAILSAFE_SENSORS", 3) => Some("BAD_DEPTH"),
+        // The code is the number of the core that became primary.
+        ("EKF_PRIMARY", _) => return Some("PRIMARY_LANE_CHANGED"),
         // The code is the number of the mode that could not be entered.
         ("FLIGHT_MODE", _) => return Some("MODE_CHANGE_FAILED"),
         (name, 0) if is_failsafe(name) => Some("FAILSAFE_RESOLVED"),
@@ -299,9 +302,23 @@ pub fn error_code_name(subsystem: u64, code: u64) -> Option<&'static str> {
     })
 }
 
+/// True if an `ERR` record reports that a problem ended: code 0, except for
+/// `FLIGHT_MODE`, whose code is the number of the mode that could not be
+/// entered (0 is `STABILIZE` on a copter and `MANUAL` on a plane), and
+/// `EKF_PRIMARY`, whose code is the number of the core that took over.
+pub fn is_error_resolved(subsystem: u64, code: u64) -> bool {
+    code == 0
+        && !matches!(
+            error_subsystem_name(subsystem),
+            Some("FLIGHT_MODE" | "EKF_PRIMARY")
+        )
+}
+
 fn is_failsafe(subsystem: &str) -> bool {
     // CPU is the main loop lockup failsafe, which cuts the motors.
-    subsystem.starts_with("FAILSAFE") || matches!(subsystem, "THRUST_LOSS_CHECK" | "CPU")
+    // PILOT_INPUT is the ArduSub failsafe for lost manual control.
+    subsystem.starts_with("FAILSAFE")
+        || matches!(subsystem, "THRUST_LOSS_CHECK" | "CPU" | "PILOT_INPUT")
 }
 
 /// The name of an `EV.Id` value (`LogEvent`).
@@ -446,6 +463,14 @@ mod tests {
         assert_eq!(error_code_name(3, 4), Some("UNHEALTHY"));
         assert_eq!(error_code_name(3, 0), Some("ERROR_RESOLVED"));
         assert_eq!(error_code_name(11, 2), Some("GPS_GLITCH"));
+        // These three were FAILED_TO_INITIALISE (or ERROR_RESOLVED for core
+        // 0), FAILED_TO_INITIALISE and unnamed.
+        assert_eq!(error_code_name(24, 0), Some("PRIMARY_LANE_CHANGED"));
+        assert_eq!(error_code_name(24, 1), Some("PRIMARY_LANE_CHANGED"));
+        assert_eq!(error_code_name(28, 1), Some("FAILSAFE_OCCURRED"));
+        assert_eq!(error_code_name(26, 3), Some("BAD_DEPTH"));
+        assert!(is_error_resolved(6, 0) && !is_error_resolved(6, 1));
+        assert!(!is_error_resolved(10, 0) && !is_error_resolved(24, 0));
         assert_eq!(error_code_name(3, 9), None);
         assert_eq!(error_code_name(99, 1), None);
 

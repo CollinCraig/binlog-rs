@@ -1,5 +1,5 @@
 //! Additional post-flight triage indicators. All timestamps are boot microseconds.
-use super::integer_scale;
+use super::{integer_scale, FlightClock};
 use crate::common::MAX_LISTED_EVENTS;
 use crate::names::{error_code_name, error_subsystem_name, event_name, Vehicle};
 use crate::Verdict;
@@ -31,6 +31,9 @@ const LIMITS: Thresholds = Thresholds {
     drop_fail: 0.20,
     ceiling_us: 1950,
 };
+
+/// One reading: flight (see [`FlightClock`]), boot microseconds, value.
+type Reading<T> = (u32, u64, T);
 
 /// Time-ordered evidence for an error, vehicle event, or primary lane change.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -122,10 +125,13 @@ impl Events {
 
 #[derive(Default, Debug)]
 pub(super) struct Collector {
-    mag: Vec<(u64, f64)>,
-    current: [Vec<(u64, f64)>; 2],
-    voltage: [Vec<(u64, f64)>; 2],
-    lanes: [Vec<(u64, i64)>; 2],
+    /// The clock of the readings below. Other messages do not take part: the
+    /// `TimeMS` of an old `GPS` record is the time of the week.
+    clock: FlightClock,
+    mag: Vec<Reading<f64>>,
+    current: [Vec<Reading<f64>>; 2],
+    voltage: [Vec<Reading<f64>>; 2],
+    lanes: [Vec<Reading<i64>>; 2],
     events: Events,
     spread: Option<u64>,
     ceiling: usize,
@@ -140,7 +146,8 @@ impl Collector {
                     let label = error_code_name(sub, code);
                     let grade = match label {
                         Some("FAILSAFE_OCCURRED" | "CRASH" | "LOSS_OF_CONTROL") => Verdict::Fail,
-                        Some("MODE_CHANGE_FAILED") => Verdict::Warn,
+                        // Their code is a mode or a lane, so 0 is not "resolved".
+                        Some("MODE_CHANGE_FAILED" | "PRIMARY_LANE_CHANGED") => Verdict::Warn,
                         _ if code == 0 => Verdict::Pass,
                         _ => Verdict::Warn,
                     };
@@ -179,7 +186,8 @@ impl Collector {
                     r.get("PI").and_then(|v| v.as_i64()).filter(|v| *v >= 0),
                 ) {
                     let slot = usize::from(r.name() == "NKF4");
-                    self.lanes[slot].push((time, lane));
+                    let flight = self.clock.flight_at(time);
+                    self.lanes[slot].push((flight, time, lane));
                 }
             }
             "MAG" if unsigned("I").unwrap_or(0) == 0 => {
@@ -188,7 +196,7 @@ impl Collector {
                 {
                     let field = x.hypot(y).hypot(z);
                     if field.is_finite() {
-                        self.mag.push((t, field));
+                        self.mag.push((self.clock.flight_at(t), t, field));
                     }
                 }
             }
@@ -200,6 +208,7 @@ impl Collector {
                     == 0 =>
             {
                 if let Some(t) = time {
+                    let flight = self.clock.flight_at(t);
                     let source = usize::from(r.name() == "CURR");
                     let scaled = |name| {
                         Some(
@@ -208,17 +217,18 @@ impl Collector {
                         )
                     };
                     if let Some(v) = scaled("Volt").filter(|v| *v > 0.5) {
-                        self.voltage[source].push((t, v));
+                        self.voltage[source].push((flight, t, v));
                     }
                     if let Some(i) = scaled("Curr").filter(|v| *v >= 0.0) {
-                        self.current[source].push((t, i));
+                        self.current[source].push((flight, t, i));
                     }
                 }
             }
             "RCOU" => {
-                let mut values = ["C1", "C2", "C3", "C4"]
+                // Copter 3.3 and older name the columns `Ch1` to `Ch4`.
+                let mut values = [("C1", "Ch1"), ("C2", "Ch2"), ("C3", "Ch3"), ("C4", "Ch4")]
                     .into_iter()
-                    .filter_map(unsigned)
+                    .filter_map(|(name, old)| unsigned(name).or_else(|| unsigned(old)))
                     .filter(|v| (800..=2200).contains(v));
                 if let Some(first) = values.next() {
                     let (lo, hi) =
@@ -242,11 +252,10 @@ impl Collector {
                 continue;
             }
             timeline = Verdict::Pass;
-            lanes.sort_by_key(|row| row.0);
+            lanes.sort_by_key(|row| (row.0, row.1));
             for pair in lanes.windows(2) {
-                let (time_us, code) = pair[1];
-                let previous = pair[0].1;
-                if code != previous {
+                let [(before, _, previous), (flight, time_us, code)] = [pair[0], pair[1]];
+                if flight == before && code != previous {
                     self.events.push(Event {
                         time_us: Some(time_us),
                         source,
@@ -261,15 +270,16 @@ impl Collector {
         }
         let current = primary(&mut self.current);
         let mut pairs = Vec::new();
-        for (t, field) in self.mag {
-            let j = current.partition_point(|(stamp, _)| *stamp < t);
+        for (flight, t, field) in self.mag {
+            let j = current.partition_point(|row| (row.0, row.1) < (flight, t));
             let nearest = [j.checked_sub(1), Some(j)]
                 .into_iter()
                 .flatten()
                 .filter_map(|i| current.get(i))
-                .min_by_key(|(s, _)| s.abs_diff(t));
-            if let Some(&(_, amps)) =
-                nearest.filter(|(s, _)| s.abs_diff(t) <= LIMITS.pair_window_us)
+                .filter(|row| row.0 == flight)
+                .min_by_key(|row| row.1.abs_diff(t));
+            if let Some(&(_, _, amps)) =
+                nearest.filter(|row| row.1.abs_diff(t) <= LIMITS.pair_window_us)
             {
                 pairs.push((amps, field));
             }
@@ -279,8 +289,8 @@ impl Collector {
         let dip = voltage
             .windows(2)
             .filter_map(|pair| {
-                let [(a, v), (b, w)] = [pair[0], pair[1]];
-                (b > a && b - a <= LIMITS.dip_window_us).then(|| {
+                let [(before, a, v), (flight, b, w)] = [pair[0], pair[1]];
+                (flight == before && b > a && b - a <= LIMITS.dip_window_us).then(|| {
                     let drop = ((v - w) / v).max(0.0);
                     let fraction = [LIMITS.drop_warn, LIMITS.drop_fail]
                         .into_iter()
@@ -375,9 +385,10 @@ impl Collector {
         }
     }
 }
-fn primary(series: &mut [Vec<(u64, f64)>; 2]) -> &[(u64, f64)] {
+/// The preferred series that has readings, sorted by flight and time.
+fn primary(series: &mut [Vec<Reading<f64>>; 2]) -> &[Reading<f64>] {
     let index = usize::from(series[0].is_empty());
-    series[index].sort_by_key(|v| v.0);
+    series[index].sort_by_key(|row| (row.0, row.1));
     &series[index]
 }
 fn interference(pairs: &[(f64, f64)]) -> (Verdict, Option<f64>) {
@@ -421,4 +432,165 @@ fn interference(pairs: &[(f64, f64)]) -> (Verdict, Option<f64>) {
         Verdict::Pass
     };
     (grade, Some(r))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::health::{analyze, HealthOptions};
+    use binlog_core::synth::{LogBuilder, Val};
+
+    /// One 10 Hz tick of a flight.
+    #[derive(Clone, Copy)]
+    struct Tick {
+        time_us: u64,
+        volts: f64,
+        amps: f64,
+        field: f64,
+        lane: u64,
+    }
+
+    /// Two flights of 8 s. The clock of the second starts again.
+    fn joined(change: impl Fn(usize, u64, &mut Tick)) -> Vec<Tick> {
+        let mut ticks = Vec::new();
+        for flight in 0..2 {
+            for i in 0..80 {
+                let mut tick = Tick {
+                    time_us: 1_000_000 + i * 100_000,
+                    volts: 16.5,
+                    amps: 10.0,
+                    field: 400.0,
+                    lane: 0,
+                };
+                change(flight, i, &mut tick);
+                ticks.push(tick);
+            }
+        }
+        ticks
+    }
+
+    fn triage(ticks: &[Tick]) -> Report {
+        let mut log = LogBuilder::new();
+        log.add_format(1, "BAT", "Qff", "TimeUS,Volt,Curr").unwrap();
+        log.add_format(2, "MAG", "Qfff", "TimeUS,MagX,MagY,MagZ")
+            .unwrap();
+        log.add_format(3, "XKF4", "QB", "TimeUS,PI").unwrap();
+        for tick in ticks {
+            let time = Val::UInt(tick.time_us);
+            let zero = Val::Float(0.0);
+            log.add_record(1, &[time, Val::Float(tick.volts), Val::Float(tick.amps)])
+                .unwrap();
+            log.add_record(2, &[time, Val::Float(tick.field), zero, zero])
+                .unwrap();
+            log.add_record(3, &[time, Val::UInt(tick.lane)]).unwrap();
+        }
+        analyze(&log.finish(), "f.bin", &HealthOptions::default()).triage
+    }
+
+    /// The reading before the dip sorted next to one of the other flight
+    /// with the same time, and the dip itself next to an equal time.
+    #[test]
+    fn a_dip_in_either_of_two_joined_flights_is_found() {
+        for bad in 0..2 {
+            let report = triage(&joined(|flight, i, tick| {
+                if (flight, i) == (bad, 40) {
+                    tick.volts = 12.4;
+                }
+            }));
+            assert_eq!(report.voltage_dips, Verdict::Fail, "flight {bad}");
+            assert_eq!(report.dip_time_us, Some(5_000_000));
+        }
+        // Two packs with different charge are no dip.
+        let report = triage(&joined(|flight, _, tick| {
+            tick.volts -= 4.0 * flight as f64;
+        }));
+        assert_eq!(report.voltage_dips, Verdict::Pass);
+        assert_eq!(report.max_drop_fraction, Some(0.0));
+    }
+
+    /// Neither a damaged timestamp just before the dip nor readings that
+    /// swapped places end the flight.
+    #[test]
+    fn damaged_and_swapped_timestamps_do_not_hide_a_dip() {
+        for stamp in [0, u64::MAX] {
+            let mut log = LogBuilder::new();
+            log.add_format(1, "BAT", "Qf", "TimeUS,Volt").unwrap();
+            for i in 0..80 {
+                let time = if i == 39 {
+                    stamp
+                } else {
+                    1_000_000 + i * 100_000
+                };
+                let volts = if i < 40 { 16.5 } else { 12.4 };
+                log.add_record(1, &[Val::UInt(time), Val::Float(volts)])
+                    .unwrap();
+            }
+            let report = analyze(&log.finish(), "f.bin", &HealthOptions::default()).triage;
+            assert_eq!(report.voltage_dips, Verdict::Fail, "{stamp}");
+        }
+        let mut ticks = joined(|_, i, tick| {
+            if i == 40 {
+                tick.volts = 12.4;
+            }
+        });
+        ticks.swap(39, 40);
+        assert_eq!(triage(&ticks).voltage_dips, Verdict::Fail);
+    }
+
+    #[test]
+    fn joined_flights_on_different_lanes_are_no_lane_change() {
+        let report = triage(&joined(|flight, _, tick| tick.lane = flight as u64));
+        assert_eq!(report.timeline, Verdict::Pass);
+        assert!(report.events.is_empty(), "{:?}", report.events);
+        // A change within a flight is still one.
+        let report = triage(&joined(|flight, i, tick| {
+            tick.lane = u64::from(flight == 1 && i >= 40);
+        }));
+        assert_eq!(report.timeline, Verdict::Warn);
+        assert_eq!(report.events.len(), 1);
+        assert_eq!(report.events[0].time_us, Some(5_000_000));
+    }
+
+    /// The field follows the current in both flights, but at the same time
+    /// of the clock their currents are opposite.
+    #[test]
+    fn compass_readings_pair_with_the_current_of_their_flight() {
+        let report = triage(&joined(|flight, i, tick| {
+            tick.amps = 10.0 + 10.0 * ((i + flight as u64) % 2) as f64;
+            tick.field = 300.0 + 10.0 * tick.amps;
+        }));
+        assert_eq!(report.paired_samples, 160);
+        assert_eq!(report.compass, Verdict::Warn, "{:?}", report.correlation);
+        assert!(report.correlation.unwrap() > 0.999);
+    }
+
+    /// `ERR` 24 carries the new lane, so code 0 is a change back to lane 0.
+    /// It used to read as a resolved error.
+    #[test]
+    fn a_change_back_to_lane_0_is_not_a_resolved_error() {
+        for (subsystem, verdict) in [(24, Verdict::Warn), (3, Verdict::Pass)] {
+            let mut log = LogBuilder::new();
+            log.add_format(1, "ERR", "QBB", "TimeUS,Subsys,ECode")
+                .unwrap();
+            log.add_record(1, &[Val::UInt(5), Val::UInt(subsystem), Val::UInt(0)])
+                .unwrap();
+            let report = analyze(&log.finish(), "f.bin", &HealthOptions::default());
+            assert_eq!(report.triage.timeline, verdict, "{subsystem}");
+        }
+    }
+
+    #[test]
+    fn old_output_columns_are_checked_for_saturation() {
+        let mut log = LogBuilder::new();
+        log.add_format(1, "MSG", "Z", "Message").unwrap();
+        log.add_format(2, "RCOU", "Ihhhh", "TimeMS,Ch1,Ch2,Ch3,Ch4")
+            .unwrap();
+        log.add_record(1, &[Val::Str("APM:Copter V3.3-dev (ae3192b8)")])
+            .unwrap();
+        let row = [100, 1990, 1500, 1500, 1500].map(Val::Int);
+        log.add_record(2, &row).unwrap();
+        let report = analyze(&log.finish(), "f.bin", &HealthOptions::default());
+        assert_eq!(report.triage.saturation, Verdict::Warn);
+        assert_eq!(report.triage.max_spread_us, Some(490));
+    }
 }

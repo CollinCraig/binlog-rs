@@ -118,7 +118,9 @@ impl AccelSeries {
     /// The median time step picks the typical spacing, which ignores gaps
     /// and repeated timestamps. Timestamps are whole microseconds, so the
     /// median alone is quantised (2499 or 2500 for a 400 Hz stream); the
-    /// result is the mean of the steps within 50 % of the median.
+    /// result is the mean of the steps within 50 % of the median. If the
+    /// median falls between two groups of steps with none near it, it is the
+    /// median itself.
     pub fn sample_rate(&self) -> Option<f64> {
         let mut steps: Vec<f64> = self
             .t_us
@@ -131,7 +133,11 @@ impl AccelSeries {
             .iter()
             .filter(|step| **step > 0.5 * typical && **step < 1.5 * typical)
             .fold((0.0, 0usize), |(sum, count), step| (sum + step, count + 1));
-        (count > 0 && sum > 0.0).then(|| 1e6 * count as f64 / sum)
+        Some(if count > 0 {
+            1e6 * count as f64 / sum
+        } else {
+            1e6 / typical
+        })
     }
 }
 
@@ -732,6 +738,24 @@ mod tests {
         assert!((fast.sample_rate().unwrap() - 3000.0).abs() < 0.01);
         assert_eq!(AccelSeries::default().sample_rate(), None);
         assert!(AccelSeries::default().is_empty());
+    }
+
+    /// Steps of 1 ms and 4 ms in turn: with as many of one as of the other
+    /// the median is 2.5 ms, no step is near it, and there was no rate. The
+    /// samples then went ungraded.
+    #[test]
+    fn a_median_between_two_steps_is_still_a_rate() {
+        let mut s = AccelSeries::default();
+        let mut t = 0;
+        for i in 0..4001 {
+            s.push(t, 20.0 * (i as f32 * 0.9).sin(), 0.0, -9.8);
+            t += if i % 2 == 0 { 4000 } else { 1000 };
+        }
+        assert_eq!(s.sample_rate(), Some(400.0));
+        let accel = BTreeMap::from([(("IMU", 0u8), s)]);
+        let report = analyze(&BTreeMap::new(), &accel);
+        assert_eq!(report.verdict, Verdict::Fail, "{:?}", report.reasons);
+        assert!(report.accel[0].x.ac_rms > 10.0);
     }
 
     #[test]

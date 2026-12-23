@@ -237,7 +237,8 @@ pub struct SagStats {
     /// Resting (no load) voltage the sag is measured from.
     pub rest_v: f64,
     /// `"idle_before_takeoff"` if measured in the first seconds at idle
-    /// current, `"extrapolated_to_zero_current"` if taken from the fit.
+    /// current, `"extrapolated_to_zero_current"` if computed from the
+    /// resistance, `"highest_voltage"` if there is no resistance estimate.
     pub rest_source: &'static str,
     /// Mean voltage over the top 5 % of current samples.
     pub loaded_v: f64,
@@ -681,11 +682,11 @@ pub fn analyze(
             "no current sensor data: resistance and sag are not available",
         ));
     } else {
-        let span = {
+        let (span, high_curr) = {
             let mut sorted = curr.clone();
             let hi = percentile(&mut sorted, 97.5).unwrap_or(0.0);
             let lo = percentile(&mut sorted, 2.5).unwrap_or(0.0);
-            hi - lo
+            (hi - lo, hi)
         };
         let mean_curr = curr.iter().sum::<f64>() / n as f64;
         report.current = Some(CurrentStats {
@@ -709,12 +710,17 @@ pub fn analyze(
         let r2 = regression.map_or(0.0, |r| r.r2);
         let to_mohm = |r: Option<f64>| round_opt(r.map(|r| r * 1000.0), 2);
 
-        let (estimated, quality) = if span < MIN_CURRENT_SPAN_A || valid.is_empty() {
+        let (estimated, quality) = if span < MIN_CURRENT_SPAN_A {
             (
                 None,
                 format!(
                     "current only varied by {span:.1} A: not enough load change to measure resistance"
                 ),
+            )
+        } else if valid.is_empty() {
+            (
+                None,
+                String::from("the voltage does not fall with the current: no plausible resistance"),
             )
         } else {
             let lowest = valid.iter().copied().fold(f64::INFINITY, f64::min);
@@ -773,18 +779,41 @@ pub fn analyze(
         });
 
         // Sag: resting voltage against the lowest voltage under load.
-        let idle_limit = (0.05 * peak_curr).max(1.0);
-        let mut early_idle: Vec<f64> = (0..n)
-            .filter(|&i| curr[i] <= idle_limit && t[i] <= t[0] + 5.0)
+        // The peak counts for at most twice the 97.5th percentile: one
+        // corrupt current sample would otherwise raise the limit until the
+        // flight itself is idle.
+        let idle_limit = (0.05 * peak_curr.min(2.0 * high_curr)).max(1.0);
+        // Only the start of the log. In a second flight joined on, with its
+        // clock starting again, idle samples include those after landing.
+        let early = (0..n).take_while(|&i| (t[i] - t[0]).abs() <= 5.0);
+        let mut early_idle: Vec<f64> = early
+            .clone()
+            .filter(|&i| curr[i] <= idle_limit)
             .map(|i| volt[i])
             .collect();
-        let (rest_v, rest_source) = match (early_idle.len() >= 3, regression) {
-            (true, _) => (
+        // The fit reaches zero current only as well as it measures the
+        // resistance. Over a small spread of current, or with a slope the
+        // other estimators contradict, it lands volts away from the pack.
+        // Then the graded resistance is added back to the first samples.
+        let fit = regression.filter(|fit| {
+            plausible(&fit.resistance)
+                && estimated.is_some_and(|mohm| fit.resistance * 1000.0 >= 0.5 * mohm)
+        });
+        let (rest_v, rest_source) = if early_idle.len() >= 3 {
+            (
                 median(&mut early_idle).unwrap_or(volt[0]),
                 "idle_before_takeoff",
-            ),
-            (false, Some(fit)) => (fit.v0, "extrapolated_to_zero_current"),
-            (false, None) => (max_v, "highest_voltage"),
+            )
+        } else if let Some(fit) = fit {
+            (fit.v0, "extrapolated_to_zero_current")
+        } else if let Some(mohm) = estimated {
+            let mut unloaded: Vec<f64> = early.map(|i| volt[i] + mohm / 1000.0 * curr[i]).collect();
+            (
+                median(&mut unloaded).unwrap_or(max_v),
+                "extrapolated_to_zero_current",
+            )
+        } else {
+            (max_v, "highest_voltage")
         };
         let heavy_limit = {
             let mut sorted = curr.clone();
@@ -1109,6 +1138,93 @@ mod tests {
         series.curr[1500] = 5000.0;
         let estimate = ir(&series);
         assert!((estimate - 68.0).abs() < 2.0, "{estimate} mOhm");
+    }
+
+    /// A log that starts in flight with too little load change for a
+    /// resistance. The current follows the voltage of the pack, so the fit
+    /// put the resting voltage at 0 V, and 1.8 V of sag read as -14.6 V.
+    #[test]
+    fn a_fit_without_load_changes_is_no_resting_voltage() {
+        let mut series = BatterySeries::default();
+        for i in 0..600 {
+            let volt = 16.4 - 1.8 * f64::from(i) / 600.0;
+            let curr = 14.0 * volt / 16.4;
+            series.push(100.0 + f64::from(i) * 0.1, volt, curr, f64::NAN, f64::NAN);
+        }
+        let report = analyze(&series, &lipo(), Some(4), "BAT", 0);
+        assert_eq!(report.ir.as_ref().unwrap().estimated_mohm, None);
+        let sag = report.sag.as_ref().unwrap();
+        assert_eq!((sag.rest_v, sag.rest_source), (16.4, "highest_voltage"));
+        assert!((sag.max_sag_v - 1.797).abs() < 1e-9, "{sag:?}");
+        assert_eq!(report.verdict, Verdict::Warn);
+    }
+
+    /// One corrupt current sample raised the idle limit past the hover
+    /// current, or without idle samples flattened the fit. Either way the
+    /// resting voltage came out loaded, and the sag passed.
+    #[test]
+    fn one_current_spike_does_not_hide_the_sag() {
+        for idle in [15, 0] {
+            let mut series = BatterySeries::default();
+            for i in 0..600 {
+                let curr = if i < idle {
+                    0.4
+                } else if i % 200 >= 160 {
+                    38.0
+                } else {
+                    18.0
+                };
+                let volt = 16.6 - 0.035 * curr;
+                series.push(f64::from(i) * 0.1, volt, curr, f64::NAN, f64::NAN);
+            }
+            let sag = |s: &BatterySeries| {
+                let report = analyze(s, &lipo(), Some(4), "BAT", 0);
+                (report.sag.unwrap().max_sag_v, report.reasons)
+            };
+            let (clean, _) = sag(&series);
+            assert!((clean - 1.33).abs() < 0.02, "{clean}");
+            series.curr[300] = 5000.0;
+            let (spiked, reasons) = sag(&series);
+            assert!((spiked - clean).abs() < 0.002, "{spiked} {clean}");
+            assert!(reasons.iter().any(|r| r.contains("sag")), "{reasons:?}");
+        }
+    }
+
+    /// The clock of the second flight starts again, so all of it, landed on
+    /// a used pack included, was within 5 s of the first sample.
+    #[test]
+    fn a_joined_flight_does_not_lower_the_resting_voltage() {
+        let mut series = BatterySeries::default();
+        let mut add = |start: f64| {
+            for i in 0..600 {
+                let (rest, curr) = match i {
+                    0..30 => (16.6, 0.4),
+                    30..300 => (16.6 - 0.0025 * f64::from(i - 30), 38.0),
+                    _ => (15.4, 0.4),
+                };
+                let t = start + f64::from(i) * 0.1;
+                series.push(t, rest - 0.03 * curr, curr, f64::NAN, f64::NAN);
+            }
+        };
+        add(100.0);
+        add(5.0);
+        let report = analyze(&series, &lipo(), Some(4), "BAT", 0);
+        let sag = report.sag.as_ref().unwrap();
+        assert_eq!(sag.rest_source, "idle_before_takeoff");
+        assert!((sag.rest_v - 16.588).abs() < 1e-9, "{sag:?}");
+        assert!(report.reasons.iter().any(|r| r.contains("sag")));
+    }
+
+    #[test]
+    fn a_voltage_that_ignores_the_load_is_named_as_the_reason() {
+        let mut series = BatterySeries::default();
+        for i in 0..600 {
+            let curr = if i % 40 < 20 { 33.0 } else { 18.0 };
+            series.push(f64::from(i) * 0.1, 16.5, curr, f64::NAN, f64::NAN);
+        }
+        let ir = analyze(&series, &lipo(), Some(4), "BAT", 0).ir.unwrap();
+        assert_eq!(ir.estimated_mohm, None);
+        assert!(ir.quality.contains("no plausible resistance"), "{ir:?}");
     }
 
     #[test]

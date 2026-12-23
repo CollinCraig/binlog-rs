@@ -104,6 +104,25 @@ fn drain(bytes: &[u8]) -> Result<Drained, TestCaseError> {
     Ok(Drained { stats, records })
 }
 
+/// The number of cells in every row of a CSV text, read as RFC 4180 has it:
+/// commas and line breaks inside quotes belong to the cell.
+fn csv_widths(text: &str) -> Vec<usize> {
+    let mut widths = Vec::new();
+    let (mut cells, mut quoted) = (1, false);
+    for c in text.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ',' if !quoted => cells += 1,
+            '\n' if !quoted => {
+                widths.push(cells);
+                cells = 1;
+            }
+            _ => {}
+        }
+    }
+    widths
+}
+
 /// Runs every command of the CLI library on a log image. None may panic,
 /// and what they print has to be well formed.
 fn run_commands(bytes: &[u8]) -> Result<(), TestCaseError> {
@@ -162,6 +181,10 @@ fn run_commands(bytes: &[u8]) -> Result<(), TestCaseError> {
         let text = String::from_utf8(out).expect("CSV is UTF-8");
         if outcome.total_rows() > 0 {
             prop_assert!(text.ends_with('\n'));
+            // One header row, then one row per record, all equally wide.
+            let widths = csv_widths(&text);
+            prop_assert_eq!(widths.len() as u64, outcome.total_rows() + 1);
+            prop_assert!(widths.iter().all(|w| *w == widths[0]), "{:?}", text);
         }
     }
     Ok(())
@@ -256,7 +279,7 @@ fn logs() -> impl Strategy<Value = Log> {
 
 /// The layouts the health checks read, as real firmware writes them (and
 /// the pre-TimeUS `CURR` with integer volts and amps).
-const FLIGHT_LAYOUTS: [(u8, &str, &str, &str); 10] = [
+const FLIGHT_LAYOUTS: [(u8, &str, &str, &str); 13] = [
     (20, "MSG", "QZ", "TimeUS,Message"),
     (21, "PARM", "QNff", "TimeUS,Name,Value,Default"),
     (22, "MODE", "QMBB", "TimeUS,Mode,ModeNum,Rsn"),
@@ -282,6 +305,9 @@ const FLIGHT_LAYOUTS: [(u8, &str, &str, &str); 10] = [
         "IhhhHfh",
         "TimeMS,Thr,ThrInt,Volt,Curr,Vcc,CurrTot",
     ),
+    (30, "MAG", "QBfff", "TimeUS,I,MagX,MagY,MagZ"),
+    (31, "RCOU", "QHHHH", "TimeUS,C1,C2,C3,C4"),
+    (32, "NKF4", "QBccccHBIb", "TimeUS,C,SV,SP,SH,SM,FS,TS,SS,PI"),
 ];
 
 /// How the payload of a flight record is filled.
@@ -529,6 +555,9 @@ proptest! {
         let report = health::analyze(&log, "fuzz.bin", &HealthOptions::default());
         let v = report.verdicts;
         prop_assert_eq!(report.overall, v.vibration.max(v.ekf).max(v.battery));
+        let t = &report.triage;
+        let triage = t.compass.max(t.timeline).max(t.voltage_dips).max(t.saturation);
+        prop_assert_eq!(report.combined, report.overall.max(triage));
         let own = diff::compare(&log, "a.bin", &log, "a.bin", &DiffOptions::default());
         prop_assert!(!own.is_regression(), "{:?}", own.regressions);
     }

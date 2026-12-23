@@ -3,8 +3,11 @@
 //!
 //! Default chemistry profiles, limits, and estimators for LiPo and Li-ion packs.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
+use super::{FlightClock, MIN_FLIGHT_SAMPLES};
 use crate::common::{median, percentile, round_opt, round_to, Limit, Verdict};
 
 /// Below this spread of current (97.5th minus 2.5th percentile, in A) the
@@ -205,6 +208,22 @@ impl BatterySeries {
     }
 }
 
+/// The samples `health` collects from `BAT` or `CURR` records.
+#[derive(Debug, Default)]
+pub(crate) struct BatteryLog {
+    series: BatterySeries,
+    /// Flight of every sample (see [`FlightClock`]).
+    flights: Vec<u32>,
+}
+
+impl BatteryLog {
+    /// Appends one sample.
+    pub(crate) fn push(&mut self, flight: u32, t: f64, volt: f64, curr: f64, mah: f64, res: f64) {
+        self.flights.push(flight);
+        self.series.push(t, volt, curr, mah, res);
+    }
+}
+
 /// Voltage figures of a flight.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct VoltageStats {
@@ -348,6 +367,21 @@ impl BatteryReport {
             thresholds: None,
             notes: Vec::new(),
         }
+    }
+
+    /// How close the worst graded figure is to its failure limit (1.0 is at
+    /// the limit). Picks between flights with the same verdict.
+    fn severity(&self) -> f64 {
+        let Some(limits) = &self.thresholds else {
+            return 0.0;
+        };
+        let cell = self.min_cell_v.map(|v| {
+            (limits.cell_full_v - v) / (limits.cell_full_v - limits.min_cell_v.fail).max(1e-9)
+        });
+        let ir = self.ir.as_ref().and_then(|ir| ir.estimated_mohm);
+        let ir = ir.map(|ir| ir / limits.pack_ir_mohm.fail);
+        let sag = self.sag.as_ref().map(|s| s.max_sag_v / limits.sag_v.fail);
+        [cell, ir, sag].into_iter().flatten().fold(0.0, f64::max)
     }
 }
 
@@ -540,10 +574,30 @@ pub fn resistance_binned(
     (sxx > 0.0).then(|| -sxy / sxx)
 }
 
+/// The sample with the highest current, if that is more than twice the
+/// second highest. One such sample is corrupt far more often than it is
+/// load, and in a short series it decides the resistance and what counts as
+/// idle.
+fn lone_spike(curr: &[f64]) -> Option<usize> {
+    let mut peak: Option<usize> = None;
+    let mut second = 1.0f64;
+    for (i, &c) in curr.iter().enumerate().filter(|(_, c)| c.is_finite()) {
+        match peak {
+            Some(at) if c <= curr[at] => second = second.max(c),
+            _ => {
+                second = peak.map_or(second, |at| second.max(curr[at]));
+                peak = Some(i);
+            }
+        }
+    }
+    peak.filter(|&at| curr[at] > 2.0 * second)
+}
+
 /// Grades a battery series against a profile.
 ///
 /// `cells_override` is the `--cells` option. `source` and `instance` name
-/// where the samples came from.
+/// where the samples came from. If the clock of the series starts again, the
+/// flights are graded one by one and the report is that of the worst.
 pub fn analyze(
     series: &BatterySeries,
     profile: &BatteryProfile,
@@ -551,17 +605,155 @@ pub fn analyze(
     source: &'static str,
     instance: u64,
 ) -> BatteryReport {
-    if series.is_empty() {
+    let mut clock = FlightClock::default();
+    let flights: Vec<u32> = series
+        .t
+        .iter()
+        .map(|t| clock.flight_at((t * 1e6) as u64))
+        .collect();
+    analyze_flights(
+        &[(source, series, &flights)],
+        profile,
+        cells_override,
+        instance,
+    )
+}
+
+/// [`analyze`] on what `health` collected. `BAT` is preferred within a
+/// flight, so a joined flight that only logged `CURR` is graded as well.
+pub(crate) fn analyze_collected(
+    bat: &BatteryLog,
+    curr: &BatteryLog,
+    profile: &BatteryProfile,
+    cells_override: Option<u32>,
+) -> BatteryReport {
+    let sources = [
+        ("BAT", &bat.series, bat.flights.as_slice()),
+        ("CURR", &curr.series, curr.flights.as_slice()),
+    ];
+    analyze_flights(&sources, profile, cells_override, 0)
+}
+
+/// One message that carries battery samples: its name, the samples and the
+/// flight of each.
+type Source<'a> = (&'static str, &'a BatterySeries, &'a [u32]);
+
+/// Grades every flight on its own and returns the worst report. `sources` in
+/// order of preference.
+fn analyze_flights(
+    sources: &[Source<'_>],
+    profile: &BatteryProfile,
+    cells_override: Option<u32>,
+    instance: u64,
+) -> BatteryReport {
+    if sources.iter().all(|(_, series, _)| series.is_empty()) {
         return BatteryReport::no_data(profile, "no BAT or CURR records in the log");
     }
-    // Keep samples with a plausible voltage.
-    let keep: Vec<usize> = (0..series.len())
-        .filter(|&i| series.volt[i].is_finite() && series.volt[i] > 0.5)
-        .collect();
-    if keep.len() < 10 {
-        return BatteryReport::no_data(profile, "fewer than 10 valid battery samples");
+    // Samples with a plausible voltage, and how many each flight has.
+    let mut counts: BTreeMap<u32, [usize; 2]> = BTreeMap::new();
+    let mut valid: Vec<Vec<usize>> = Vec::with_capacity(sources.len());
+    for (slot, (_, series, flights)) in sources.iter().enumerate() {
+        let keep: Vec<usize> = (0..series.len())
+            .filter(|&i| series.volt[i].is_finite() && series.volt[i] > 0.5)
+            .collect();
+        for &i in &keep {
+            counts.entry(flights[i]).or_default()[slot] += 1;
+        }
+        valid.push(keep);
     }
+    // The source of a flight: the first that has enough samples to grade.
+    let source_of = |flight: u32| {
+        let count = counts.get(&flight).copied().unwrap_or_default();
+        (0..count.len())
+            .find(|&slot| count[slot] >= MIN_FLIGHT_SAMPLES)
+            .unwrap_or(usize::from(count[0] == 0))
+    };
+
+    let mut worst: Option<(BatteryReport, f64, u32)> = None;
+    let mut graded = 0usize;
+    for (slot, &(source, series, flights)) in sources.iter().enumerate() {
+        let of_source: Vec<(u32, usize)> = counts
+            .iter()
+            .filter(|(flight, _)| source_of(**flight) == slot)
+            .map(|(flight, count)| (*flight, count[slot]))
+            .collect();
+        let long: Vec<u32> = of_source
+            .iter()
+            .filter(|(_, count)| *count >= MIN_FLIGHT_SAMPLES)
+            .map(|(flight, _)| *flight)
+            .collect();
+        // A few samples on their own are mostly a damaged timestamp. They
+        // count towards the flight before them, or else the first one, so
+        // that a low voltage among them is not lost.
+        let mut groups: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for &i in &valid[slot] {
+            let flight = flights[i];
+            if source_of(flight) != slot {
+                continue;
+            }
+            let before = long.partition_point(|f| *f <= flight);
+            let group = long
+                .get(before.saturating_sub(1))
+                .or(of_source.first().map(|(first, _)| first))
+                .copied()
+                .unwrap_or(flight);
+            groups.entry(group).or_default().push(i);
+        }
+        for (flight, keep) in groups {
+            if keep.len() < MIN_FLIGHT_SAMPLES {
+                continue;
+            }
+            graded += 1;
+            let report = analyze_flight(
+                (source, series, flights),
+                &keep,
+                flight,
+                profile,
+                cells_override,
+                instance,
+            );
+            let severity = report.severity();
+            let replaces = worst.as_ref().is_none_or(|(other, other_severity, _)| {
+                report.verdict > other.verdict
+                    || (report.verdict == other.verdict && severity > *other_severity)
+            });
+            if replaces {
+                worst = Some((report, severity, flight));
+            }
+        }
+    }
+    let Some((mut report, _, flight)) = worst else {
+        return BatteryReport::no_data(profile, "fewer than 10 valid battery samples");
+    };
+    if graded > 1 {
+        let start = sources
+            .iter()
+            .find(|(source, _, _)| Some(*source) == report.source)
+            .and_then(|(_, series, flights)| {
+                let first = flights.iter().position(|f| *f == flight)?;
+                series.t.get(first).copied()
+            })
+            .unwrap_or(0.0);
+        report.notes.push(format!(
+            "the clock starts again in this log, which holds {graded} flights: \
+             these are the figures of the worst one, whose battery records start at {start:.1} s"
+        ));
+    }
+    report
+}
+
+/// Grades the samples `keep` of one flight. A few of them can be from
+/// another flight number if their timestamps are damaged.
+fn analyze_flight(
+    (source, series, flights): Source<'_>,
+    keep: &[usize],
+    flight: u32,
+    profile: &BatteryProfile,
+    cells_override: Option<u32>,
+    instance: u64,
+) -> BatteryReport {
     let pick = |v: &[f64]| -> Vec<f64> { keep.iter().map(|&i| v[i]).collect() };
+    let flights: Vec<u32> = keep.iter().map(|&i| flights[i]).collect();
     let t = pick(&series.t);
     let volt = pick(&series.volt);
     let curr_raw = pick(&series.curr);
@@ -576,7 +768,15 @@ pub fn analyze(
         .filter(|c| c.is_finite())
         .fold(f64::NEG_INFINITY, f64::max);
     let has_current = finite_curr > n / 2 && peak_curr > 0.2;
-    let curr = fill_gaps(&curr_raw);
+    // The current of the spike is a gap; its voltage still counts.
+    let spike = lone_spike(&curr_raw);
+    let curr = {
+        let mut known = curr_raw;
+        if let Some(at) = spike {
+            known[at] = f64::NAN;
+        }
+        fill_gaps(&known)
+    };
 
     // Charge used: the logged counter if it is there, else integrated current.
     let finite_mah = mah_raw.iter().filter(|q| q.is_finite()).count();
@@ -587,8 +787,10 @@ pub fn analyze(
     } else {
         let mut total = 0.0;
         let mut out = Vec::with_capacity(n);
+        // Time only passes between samples of the same clock.
+        let mut last: BTreeMap<u32, f64> = BTreeMap::new();
         for i in 0..n {
-            let dt = if i == 0 { 0.0 } else { t[i] - t[i - 1] };
+            let dt = t[i] - last.insert(flights[i], t[i]).unwrap_or(t[i]);
             total += curr[i] * dt / 3.6;
             out.push(total);
         }
@@ -686,6 +888,9 @@ pub fn analyze(
             let mut sorted = curr.clone();
             let hi = percentile(&mut sorted, 97.5).unwrap_or(0.0);
             let lo = percentile(&mut sorted, 2.5).unwrap_or(0.0);
+            // In a short series the percentiles lean on the highest and the
+            // lowest sample. Leave those two out: one of them can be corrupt.
+            let (hi, lo) = (hi.min(sorted[n - 2]), lo.max(sorted[1]));
             (hi - lo, hi)
         };
         let mean_curr = curr.iter().sum::<f64>() / n as f64;
@@ -696,10 +901,16 @@ pub fn analyze(
         });
         report.consumed_mah = Some(round_to(mah[n - 1], 1));
 
-        let regression = resistance_regression(&volt, &curr, &mah);
-        let (r_step, steps_used) = resistance_steps(&t, &volt, &curr, 0.5, 2.0);
+        // The held value of the spike does not belong to its voltage.
+        let measured = |v: &[f64]| -> Vec<f64> {
+            (0..n).filter(|i| Some(*i) != spike).map(|i| v[i]).collect()
+        };
+        let (fit_t, fit_volt) = (measured(&t), measured(&volt));
+        let (fit_curr, fit_mah) = (measured(&curr), measured(&mah));
+        let regression = resistance_regression(&fit_volt, &fit_curr, &fit_mah);
+        let (r_step, steps_used) = resistance_steps(&fit_t, &fit_volt, &fit_curr, 0.5, 2.0);
         let soc_slope = regression.map_or(0.0, |r| r.soc_slope);
-        let r_bin = resistance_binned(&volt, &curr, &mah, soc_slope, 8);
+        let r_bin = resistance_binned(&fit_volt, &fit_curr, &fit_mah, soc_slope, 8);
         let r_reg = regression.map(|r| r.resistance);
         let plausible = |r: &f64| r.is_finite() && *r > 0.0 && *r < 2.0;
         let mut valid: Vec<f64> = [r_reg, r_step, r_bin]
@@ -783,9 +994,10 @@ pub fn analyze(
         // corrupt current sample would otherwise raise the limit until the
         // flight itself is idle.
         let idle_limit = (0.05 * peak_curr.min(2.0 * high_curr)).max(1.0);
-        // Only the start of the log. In a second flight joined on, with its
-        // clock starting again, idle samples include those after landing.
-        let early = (0..n).take_while(|&i| (t[i] - t[0]).abs() <= 5.0);
+        let start = flights.iter().position(|f| *f == flight).unwrap_or(0);
+        let early = (start..n)
+            .filter(|&i| flights[i] == flights[start] && (t[i] - t[start]).abs() <= 5.0)
+            .filter(|&i| Some(i) != spike);
         let mut early_idle: Vec<f64> = early
             .clone()
             .filter(|&i| curr[i] <= idle_limit)
@@ -1187,6 +1399,31 @@ mod tests {
             let (spiked, reasons) = sag(&series);
             assert!((spiked - clean).abs() < 0.002, "{spiked} {clean}");
             assert!(reasons.iter().any(|r| r.contains("sag")), "{reasons:?}");
+        }
+    }
+
+    /// With 20 samples or fewer the 97.5th percentile lies between the two
+    /// highest currents, so one corrupt sample still raised the idle limit.
+    #[test]
+    fn one_current_spike_does_not_hide_the_sag_of_a_short_log() {
+        for n in [10, 20, 40] {
+            for spike in [100.0, 5000.0] {
+                for at in 0..n {
+                    let mut series = BatterySeries::default();
+                    for i in 0..n {
+                        let curr = if i % 10 < 7 { 18.0 } else { 38.0 };
+                        let volt = 16.6 - 0.035 * curr;
+                        let logged = if i == at { spike } else { curr };
+                        series.push(i as f64 * 0.1, volt, logged, f64::NAN, f64::NAN);
+                    }
+                    let report = analyze(&series, &lipo(), Some(4), "BAT", 0);
+                    let sag = report.sag.unwrap();
+                    assert!(
+                        report.verdict >= Verdict::Warn && sag.max_sag_v > 1.2,
+                        "{n} samples, {spike} A at {at}: {sag:?}"
+                    );
+                }
+            }
         }
     }
 

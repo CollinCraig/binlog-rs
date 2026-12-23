@@ -6,7 +6,8 @@
 //! healthy synthetic flight, plants one fault, and then damages the log in a
 //! way that leaves the records of the fault readable: junk between records,
 //! records full of NaN, a bad timestamp on the fault itself, a cut after the
-//! fault, or a second flight joined on with its clock starting again.
+//! fault, or a second flight joined on with its clock starting again. Two
+//! joined flights of different aircraft setups grade as the worse of the two.
 
 use binlog_cli::health::{self, HealthOptions, HealthReport};
 use binlog_cli::Verdict;
@@ -24,8 +25,9 @@ const XKF4: u8 = 27;
 const BAT: u8 = 28;
 const MAG: u8 = 29;
 const RCOU: u8 = 30;
+const CURR: u8 = 31;
 
-const LAYOUTS: [(u8, &str, &str, &str); 9] = [
+const LAYOUTS: [(u8, &str, &str, &str); 10] = [
     (MSG, "MSG", "QZ", "TimeUS,Message"),
     (ERR, "ERR", "QBB", "TimeUS,Subsys,ECode"),
     (EV, "EV", "QB", "TimeUS,Id"),
@@ -45,6 +47,7 @@ const LAYOUTS: [(u8, &str, &str, &str); 9] = [
     (BAT, "BAT", "QBfff", "TimeUS,Inst,Volt,Curr,CurrTot"),
     (MAG, "MAG", "QBhhh", "TimeUS,I,MagX,MagY,MagZ"),
     (RCOU, "RCOU", "QHHHH", "TimeUS,C1,C2,C3,C4"),
+    (CURR, "CURR", "QBfff", "TimeUS,Inst,Volt,Curr,CurrTot"),
 ];
 
 /// `cases` runs per property, or `PROPTEST_CASES` if that is set.
@@ -118,6 +121,59 @@ const PLAIN: Carrier = Carrier {
     time_us: None,
 };
 
+/// What differs between two healthy flights.
+#[derive(Debug, Clone, Copy)]
+struct Setup {
+    /// Boot time of the first record.
+    start_us: u64,
+    /// EKF cores in the log, and the one that is primary.
+    cores: u64,
+    primary: u64,
+    /// The battery message: `BAT`, or `CURR` as in old logs.
+    battery: u8,
+    /// Resting voltage of the pack.
+    rest_v: f64,
+    /// Idle at the start instead of flying from the first record.
+    idle: bool,
+    /// Change of the X field between low and high current. The field has 200
+    /// to 202 there, so 100 is interference.
+    field_swing: i64,
+}
+
+const HOVER: Setup = Setup {
+    start_us: 1_000_000,
+    cores: 1,
+    primary: 0,
+    battery: BAT,
+    rest_v: 16.6,
+    idle: false,
+    field_swing: 0,
+};
+
+fn setups() -> impl Strategy<Value = Setup> {
+    (
+        // Every flight lasts 8 s, so the clock of the second steps back.
+        0u64..5_000_000,
+        1u64..=3,
+        any::<Index>(),
+        any::<bool>(),
+        proptest::sample::select(vec![15.6, 16.0, 16.6]),
+        any::<bool>(),
+        proptest::sample::select(vec![0, 100, -100]),
+    )
+        .prop_map(
+            |(start_us, cores, primary, old, rest_v, idle, field_swing)| Setup {
+                start_us,
+                cores,
+                primary: primary.index(cores as usize) as u64,
+                battery: if old { CURR } else { BAT },
+                rest_v,
+                idle,
+                field_swing,
+            },
+        )
+}
+
 /// A log and the offsets at which its records start, end included.
 struct Flight {
     bytes: Vec<u8>,
@@ -129,6 +185,10 @@ struct Flight {
 /// A healthy 8 s copter hover, with `fault` planted at a tick. With
 /// `nan_ticks`, records whose floats are all NaN sit next to the good ones.
 fn flight(fault: Option<(Fault, usize, Carrier)>, nan_ticks: &[usize]) -> Flight {
+    flight_of(HOVER, fault, nan_ticks)
+}
+
+fn flight_of(setup: Setup, fault: Option<(Fault, usize, Carrier)>, nan_ticks: &[usize]) -> Flight {
     let mut log = LogBuilder::new();
     for (id, name, format, columns) in LAYOUTS {
         log.add_format(id, name, format, columns).unwrap();
@@ -143,10 +203,10 @@ fn flight(fault: Option<(Fault, usize, Carrier)>, nan_ticks: &[usize]) -> Flight
     add(
         &mut log,
         MSG,
-        &[u(1_000_000), Val::Str("ArduCopter V4.6.0 (abcdef12)")],
+        &[u(setup.start_us), Val::Str("ArduCopter V4.6.0 (abcdef12)")],
     );
     for tick in 0..TICKS {
-        let time = 1_000_000 + tick as u64 * 100_000;
+        let time = setup.start_us + tick as u64 * 100_000;
         let here = |kind: Fault, ticks: usize| {
             fault
                 .filter(|(which, at, _)| *which == kind && (*at..at + ticks).contains(&tick))
@@ -185,36 +245,45 @@ fn flight(fault: Option<(Fault, usize, Carrier)>, nan_ticks: &[usize]) -> Flight
 
         let ratio = here(Fault::EkfRatio, 1);
         let status = here(Fault::EkfStatus, 1);
-        add(
-            &mut log,
-            XKF4,
-            &[
-                stamp(ratio.or(status)),
-                u(0),
-                i(10),
-                i(if ratio.is_some() { 140 } else { 10 }),
-                i(10),
-                i(10),
-                u(u64::from(status.is_some())),
-                u(0),
-                u(831),
-                i(0),
-            ],
-        );
+        for core in 0..setup.cores {
+            // The other cores do badly, which must not be graded.
+            let primary = core == setup.primary;
+            add(
+                &mut log,
+                XKF4,
+                &[
+                    stamp(ratio.or(status)),
+                    u(core),
+                    i(if primary { 10 } else { 300 }),
+                    i(if ratio.is_some() { 140 } else { 10 }),
+                    i(10),
+                    i(10),
+                    u(u64::from(status.is_some())),
+                    u(0),
+                    u(831),
+                    i(setup.primary as i64),
+                ],
+            );
+        }
 
         // A 4S pack with 20 mOhm, stepping between 2 A and 22 A.
-        let amps = if (tick / 10) % 2 == 0 { 2.0 } else { 22.0 };
+        let high = (tick / 10) % 2 == 1;
+        let amps = match (setup.idle && tick < 10, high) {
+            (true, _) => 0.4,
+            (_, false) => 2.0,
+            (_, true) => 22.0,
+        };
         let low = here(Fault::LowCell, 5);
         let dip = here(Fault::VoltageDip, 1);
         let volts = match (low, dip) {
             (Some(_), _) => 12.8,
             (_, Some(_)) => 12.4,
-            _ => 16.6 - 0.02 * amps,
+            _ => setup.rest_v - 0.02 * amps,
         };
         let carrier = low.or(dip);
         add(
             &mut log,
-            BAT,
+            setup.battery,
             &[
                 stamp(carrier),
                 u(0),
@@ -224,7 +293,7 @@ fn flight(fault: Option<(Fault, usize, Carrier)>, nan_ticks: &[usize]) -> Flight
             ],
         );
 
-        let wobble = (tick % 3) as i64;
+        let wobble = (tick % 3) as i64 + i64::from(high) * setup.field_swing;
         add(
             &mut log,
             MAG,
@@ -259,7 +328,7 @@ fn flight(fault: Option<(Fault, usize, Carrier)>, nan_ticks: &[usize]) -> Flight
         if nan_ticks.contains(&tick) {
             let nan = f(f64::NAN);
             add(&mut log, VIBE, &[u(time), u(0), nan, nan, nan, u(0)]);
-            add(&mut log, BAT, &[u(time), u(0), nan, nan, nan]);
+            add(&mut log, setup.battery, &[u(time), u(0), nan, nan, nan]);
             let mut row = vec![u(time), u(0)];
             row.extend([f64::NAN; 6].map(f));
             add(&mut log, IMU, &row);
@@ -295,6 +364,12 @@ fn assert_seen(fault: Fault, bytes: &[u8]) -> Result<(), TestCaseError> {
         report.combined
     );
     Ok(())
+}
+
+/// No fault, or one at any tick.
+fn planted() -> impl Strategy<Value = Option<(Fault, usize, Carrier)>> {
+    let fault = (proptest::sample::select(FAULTS.to_vec()), 1..TICKS - 5);
+    proptest::option::of(fault.prop_map(|(fault, tick)| (fault, tick, PLAIN)))
 }
 
 /// Bytes without a sync marker, for a record boundary.
@@ -381,6 +456,31 @@ proptest! {
             [&good.bytes[..], &bad.bytes[..]].concat()
         };
         assert_seen(fault, &joined)?;
+    }
+
+    #[test]
+    fn joined_flights_grade_as_the_worse_of_the_two(
+        setups in (setups(), setups()),
+        faults in (planted(), planted()),
+    ) {
+        let first = flight_of(setups.0, faults.0, &[]).bytes;
+        let second = flight_of(setups.1, faults.1, &[]).bytes;
+        let grades = |bytes: &[u8]| {
+            let report = check(bytes);
+            let (core, triage) = (report.verdicts, &report.triage);
+            [
+                ("vibration", core.vibration),
+                ("ekf", core.ekf),
+                ("battery", core.battery),
+                ("compass", triage.compass),
+                ("timeline", triage.timeline),
+                ("voltage_dips", triage.voltage_dips),
+                ("saturation", triage.saturation),
+            ]
+        };
+        let worse = grades(&first).into_iter().zip(grades(&second)).map(|(a, b)| (a.0, a.1.max(b.1)));
+        let joined = grades(&[&first[..], &second[..]].concat());
+        prop_assert_eq!(joined.to_vec(), worse.collect::<Vec<_>>());
     }
 
     #[test]

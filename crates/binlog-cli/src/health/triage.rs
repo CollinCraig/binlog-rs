@@ -1,5 +1,6 @@
 //! Additional post-flight triage indicators. All timestamps are boot microseconds.
-use super::{integer_scale, FlightClock};
+use super::ekf::{lane_changes, EkfFamily, Lane};
+use super::integer_scale;
 use crate::common::MAX_LISTED_EVENTS;
 use crate::names::{error_code_name, error_subsystem_name, event_name, Vehicle};
 use crate::Verdict;
@@ -32,8 +33,9 @@ const LIMITS: Thresholds = Thresholds {
     ceiling_us: 1950,
 };
 
-/// One reading: flight (see [`FlightClock`]), boot microseconds, value.
-type Reading<T> = (u32, u64, T);
+/// One reading: flight (see [`FlightClock`](super::FlightClock)), boot
+/// microseconds, value.
+type Reading = (u32, u64, f64);
 
 /// Time-ordered evidence for an error, vehicle event, or primary lane change.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -125,19 +127,16 @@ impl Events {
 
 #[derive(Default, Debug)]
 pub(super) struct Collector {
-    /// The clock of the readings below. Other messages do not take part: the
-    /// `TimeMS` of an old `GPS` record is the time of the week.
-    clock: FlightClock,
-    mag: Vec<Reading<f64>>,
-    current: [Vec<Reading<f64>>; 2],
-    voltage: [Vec<Reading<f64>>; 2],
-    lanes: [Vec<Reading<i64>>; 2],
+    mag: Vec<Reading>,
+    /// From `BAT` and from `CURR`.
+    current: [Vec<Reading>; 2],
+    voltage: [Vec<Reading>; 2],
     events: Events,
     spread: Option<u64>,
     ceiling: usize,
 }
 impl Collector {
-    pub(super) fn observe(&mut self, r: &Record<'_, '_>, time: Option<u64>) {
+    pub(super) fn observe(&mut self, r: &Record<'_, '_>, time: Option<u64>, flight: u32) {
         let unsigned = |name| r.get(name)?.as_u64();
         let number = |name| r.get(name)?.as_f64().filter(|v| v.is_finite());
         match r.name() {
@@ -180,23 +179,13 @@ impl Collector {
                     });
                 }
             }
-            "XKF4" | "NKF4" => {
-                if let (Some(time), Some(lane)) = (
-                    time,
-                    r.get("PI").and_then(|v| v.as_i64()).filter(|v| *v >= 0),
-                ) {
-                    let slot = usize::from(r.name() == "NKF4");
-                    let flight = self.clock.flight_at(time);
-                    self.lanes[slot].push((flight, time, lane));
-                }
-            }
             "MAG" if unsigned("I").unwrap_or(0) == 0 => {
                 if let (Some(t), Some(x), Some(y), Some(z)) =
                     (time, number("MagX"), number("MagY"), number("MagZ"))
                 {
                     let field = x.hypot(y).hypot(z);
                     if field.is_finite() {
-                        self.mag.push((self.clock.flight_at(t), t, field));
+                        self.mag.push((flight, t, field));
                     }
                 }
             }
@@ -208,7 +197,6 @@ impl Collector {
                     == 0 =>
             {
                 if let Some(t) = time {
-                    let flight = self.clock.flight_at(t);
                     let source = usize::from(r.name() == "CURR");
                     let scaled = |name| {
                         Some(
@@ -241,36 +229,46 @@ impl Collector {
         }
     }
 
-    pub(super) fn finish(mut self, vehicle: Option<Vehicle>) -> Report {
+    /// Grades what was observed. `lanes` names the primary core in the `XKF4`
+    /// and in the `NKF4` records, as [`lane_changes`] takes them.
+    pub(super) fn finish(mut self, vehicle: Option<Vehicle>, lanes: [&mut [Lane]; 2]) -> Report {
         if vehicle != Some(Vehicle::Copter) {
             self.spread = None;
             self.ceiling = 0;
         }
         let mut timeline = Verdict::NoData;
-        for (source, lanes) in ["XKF4", "NKF4"].into_iter().zip(&mut self.lanes) {
-            if lanes.is_empty() {
-                continue;
+        for (family, lanes) in [EkfFamily::Xkf, EkfFamily::Nkf].into_iter().zip(lanes) {
+            // A record without a time cannot be put on the timeline.
+            if lanes.iter().any(|row| row.time_us.is_some()) {
+                timeline = Verdict::Pass;
             }
-            timeline = Verdict::Pass;
-            lanes.sort_by_key(|row| (row.0, row.1));
-            for pair in lanes.windows(2) {
-                let [(before, _, previous), (flight, time_us, code)] = [pair[0], pair[1]];
-                if flight == before && code != previous {
+            for (before, after) in lane_changes(lanes) {
+                if before.time_us.is_some() && after.time_us.is_some() {
                     self.events.push(Event {
-                        time_us: Some(time_us),
-                        source,
+                        time_us: after.time_us,
+                        source: family.message(),
                         verdict: Verdict::Warn,
-                        code,
+                        code: after.lane,
                         subsystem: None,
-                        previous_lane: Some(previous),
+                        previous_lane: Some(before.lane),
                         label: Some("PRIMARY_LANE_CHANGED"),
                     });
                 }
             }
         }
-        let current = primary(&mut self.current);
+        let current = preferred(self.current);
+        self.mag.sort_by_key(|row| row.0);
+        let mut compass = Interference::default();
+        // The pairs of one flight. Two flights can have fields that answer
+        // the current in opposite ways, or simply differ.
         let mut pairs = Vec::new();
+        let mut pairs_flight = 0;
         for (flight, t, field) in self.mag {
+            if flight != pairs_flight {
+                compass = compass.worse(interference(&pairs));
+                pairs.clear();
+                pairs_flight = flight;
+            }
             let j = current.partition_point(|row| (row.0, row.1) < (flight, t));
             let nearest = [j.checked_sub(1), Some(j)]
                 .into_iter()
@@ -284,8 +282,8 @@ impl Collector {
                 pairs.push((amps, field));
             }
         }
-        let (compass, correlation) = interference(&pairs);
-        let voltage = primary(&mut self.voltage);
+        let compass = compass.worse(interference(&pairs));
+        let voltage = preferred(self.voltage);
         let dip = voltage
             .windows(2)
             .filter_map(|pair| {
@@ -304,10 +302,13 @@ impl Collector {
             .listed
             .sort_by_key(|e| (e.time_us.is_none(), e.time_us));
         let mut reasons = Vec::new();
-        if let Some(r) = correlation.filter(|_| compass >= Verdict::Warn) {
+        if let Some(r) = compass
+            .correlation
+            .filter(|_| compass.verdict >= Verdict::Warn)
+        {
             reasons.push(format!(
                 "compass: correlation={r:.4} paired_samples={}",
-                pairs.len()
+                compass.pairs
             ));
         }
         if let Some(event) = self.events.worst {
@@ -354,9 +355,9 @@ impl Collector {
             ));
         }
         Report {
-            compass,
-            correlation,
-            paired_samples: pairs.len(),
+            compass: compass.verdict,
+            correlation: compass.correlation,
+            paired_samples: compass.pairs,
             timeline,
             reasons,
             thresholds: LIMITS,
@@ -385,13 +386,65 @@ impl Collector {
         }
     }
 }
-/// The preferred series that has readings, sorted by flight and time.
-fn primary(series: &mut [Vec<Reading<f64>>; 2]) -> &[Reading<f64>] {
-    let index = usize::from(series[0].is_empty());
-    series[index].sort_by_key(|row| (row.0, row.1));
-    &series[index]
+/// The `BAT` readings of every flight that has some, and the `CURR` readings
+/// of the others, sorted by flight and time.
+fn preferred([mut readings, mut fallback]: [Vec<Reading>; 2]) -> Vec<Reading> {
+    let key = |row: &Reading| (row.0, row.1);
+    readings.sort_by_key(key);
+    fallback.retain(|row| readings.binary_search_by_key(&row.0, |r| r.0).is_err());
+    if !fallback.is_empty() {
+        readings.append(&mut fallback);
+        readings.sort_by_key(key);
+    }
+    readings
 }
-fn interference(pairs: &[(f64, f64)]) -> (Verdict, Option<f64>) {
+
+/// Compass interference in one flight.
+#[derive(Debug, Clone, Copy)]
+struct Interference {
+    verdict: Verdict,
+    correlation: Option<f64>,
+    pairs: usize,
+}
+
+impl Default for Interference {
+    fn default() -> Self {
+        Self {
+            verdict: Verdict::NoData,
+            correlation: None,
+            pairs: 0,
+        }
+    }
+}
+
+impl Interference {
+    /// The flight with the worse verdict, then with the stronger
+    /// correlation, then with more pairs.
+    fn worse(self, other: Self) -> Self {
+        let strength = |i: &Self| i.correlation.map_or(-1.0, f64::abs);
+        let order = other
+            .verdict
+            .cmp(&self.verdict)
+            .then(strength(&other).total_cmp(&strength(&self)))
+            .then(other.pairs.cmp(&self.pairs));
+        if order.is_gt() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+fn interference(pairs: &[(f64, f64)]) -> Interference {
+    let (verdict, correlation) = correlate(pairs);
+    Interference {
+        verdict,
+        correlation,
+        pairs: pairs.len(),
+    }
+}
+
+fn correlate(pairs: &[(f64, f64)]) -> (Verdict, Option<f64>) {
     if pairs.len() < LIMITS.min_pairs {
         return (Verdict::NoData, None);
     }
@@ -559,9 +612,54 @@ mod tests {
             tick.amps = 10.0 + 10.0 * ((i + flight as u64) % 2) as f64;
             tick.field = 300.0 + 10.0 * tick.amps;
         }));
-        assert_eq!(report.paired_samples, 160);
+        assert_eq!(report.paired_samples, 80);
         assert_eq!(report.compass, Verdict::Warn, "{:?}", report.correlation);
         assert!(report.correlation.unwrap() > 0.999);
+    }
+
+    /// Fields that answer the current in opposite ways cancelled out over
+    /// two flights, and two unrelated flights could look correlated.
+    #[test]
+    fn compass_interference_is_judged_within_one_flight() {
+        let report = triage(&joined(|flight, i, tick| {
+            tick.amps = 10.0 + 10.0 * (i % 2) as f64;
+            tick.field = if (i % 2 == 0) == (flight == 0) {
+                300.0
+            } else {
+                500.0
+            };
+        }));
+        assert_eq!(report.compass, Verdict::Warn);
+        assert_eq!(report.paired_samples, 80);
+        assert!(report.correlation.unwrap().abs() > 0.999);
+        // More current and a stronger field in the second flight, with no
+        // relation between the two in either.
+        let report = triage(&joined(|flight, i, tick| {
+            tick.amps = 10.0 + 20.0 * flight as f64 + 3.0 * (i % 2) as f64;
+            tick.field = 400.0 + 200.0 * flight as f64 + 5.0 * (i / 2 % 2) as f64;
+        }));
+        assert_eq!(report.compass, Verdict::Pass, "{:?}", report.correlation);
+    }
+
+    /// The second core of old firmware has its own message. When it takes
+    /// over, only its records may name the new lane.
+    #[test]
+    fn lanes_named_by_the_second_core_of_old_firmware_count() {
+        for (first, second) in [("NKF4", "NKF9"), ("XKF4", "XKF9")] {
+            let mut log = LogBuilder::new();
+            log.add_format(1, first, "Qb", "TimeUS,PI").unwrap();
+            log.add_format(2, second, "Qb", "TimeUS,PI").unwrap();
+            for i in 0..40 {
+                let (id, lane) = if i < 20 { (1, 0) } else { (2, 1) };
+                log.add_record(id, &[Val::UInt(i * 100_000), Val::Int(lane)])
+                    .unwrap();
+            }
+            let report = analyze(&log.finish(), "f.bin", &HealthOptions::default()).triage;
+            assert_eq!(report.timeline, Verdict::Warn, "{second}");
+            assert_eq!(report.events.len(), 1);
+            assert_eq!(report.events[0].source, first);
+            assert_eq!(report.events[0].time_us, Some(2_000_000));
+        }
     }
 
     /// `ERR` 24 carries the new lane, so code 0 is a change back to lane 0.

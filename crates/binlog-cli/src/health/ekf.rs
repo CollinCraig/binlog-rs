@@ -1,11 +1,12 @@
 //! Estimator health from `XKF4` (EKF3) or `NKF4` (EKF2): innovation test
 //! ratios, fault and solution status flags, lane switches.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::FlightClock;
+use super::{FlightClock, MIN_FLIGHT_SAMPLES};
 use crate::common::{percentile, round_to, Limit, Verdict};
 
 /// Innovation test ratio. 1.0 is the point where the EKF rejects the
@@ -80,11 +81,13 @@ const BLOCK_SAMPLES: usize = 1 << 16;
 #[derive(Debug, Default)]
 pub(crate) struct SampleBlocks {
     blocks: Vec<Vec<EkfSample>>,
+    runs: FlightRuns,
 }
 
 impl SampleBlocks {
-    /// Appends one sample.
-    pub(crate) fn push(&mut self, sample: EkfSample) {
+    /// Appends one sample of a flight (see [`FlightClock`]).
+    pub(crate) fn push(&mut self, flight: u32, sample: EkfSample) {
+        self.runs.push(flight);
         match self.blocks.last_mut() {
             Some(block) if block.len() < BLOCK_SAMPLES => block.push(sample),
             last => {
@@ -98,19 +101,86 @@ impl SampleBlocks {
             }
         }
     }
+}
 
-    /// True if no sample was collected.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
+/// The flight of every sample of a core. The flight changes a few times in
+/// a log at most, so only the first sample of each run is kept.
+#[derive(Debug, Clone, Default)]
+struct FlightRuns {
+    /// Index of the first sample of a run, and its flight.
+    starts: Vec<(usize, u32)>,
+    len: usize,
+}
+
+impl FlightRuns {
+    fn push(&mut self, flight: u32) {
+        if self.starts.last().is_none_or(|run| run.1 != flight) {
+            self.starts.push((self.len, flight));
+        }
+        self.len += 1;
+    }
+
+    /// Adds the number of samples per flight to `counts`.
+    fn count(&self, counts: &mut BTreeMap<u32, usize>) {
+        let ends = self.starts.iter().skip(1).map(|run| run.0);
+        for (run, end) in self.starts.iter().zip(ends.chain([self.len])) {
+            *counts.entry(run.1).or_default() += end - run.0;
+        }
     }
 }
 
-/// One core's samples as consecutive blocks; a plain `Vec` is one block.
-type Blocks<'a> = &'a [Vec<EkfSample>];
+/// The samples of one core that are analysed.
+struct CoreSamples<'a> {
+    core: u8,
+    /// Consecutive blocks; a plain `Vec` is one block.
+    blocks: &'a [Vec<EkfSample>],
+    runs: Cow<'a, FlightRuns>,
+    /// Leaves out the samples of all other flights.
+    only: Option<&'a BTreeSet<u32>>,
+}
 
-/// Number of samples in a core's blocks.
-fn sample_count(blocks: Blocks<'_>) -> usize {
-    blocks.iter().map(Vec::len).sum()
+impl CoreSamples<'_> {
+    /// The samples in log order, each with its flight.
+    fn iter(&self) -> impl Iterator<Item = (u32, &EkfSample)> + Clone {
+        let mut runs = self.runs.starts.iter().peekable();
+        let mut flight = 0;
+        self.blocks
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(move |(index, sample)| {
+                while let Some(run) = runs.next_if(|run| run.0 <= index) {
+                    flight = run.1;
+                }
+                (flight, sample)
+            })
+            .filter(|(flight, _)| self.only.is_none_or(|only| only.contains(flight)))
+    }
+}
+
+/// The primary core (`PI`) that one record names.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Lane {
+    /// See [`FlightClock`].
+    pub(crate) flight: u32,
+    /// Boot microseconds, if the record has a time.
+    pub(crate) time_us: Option<u64>,
+    pub(crate) lane: i64,
+}
+
+/// Changes of the primary core: the record before each one and the first
+/// record after it.
+///
+/// `lanes` comes in log order, from the records of every core: when a core
+/// that is not in the log takes over, the records of the old one just stop.
+/// Records are compared within one flight, so two joined flights on
+/// different lanes are not a change.
+pub(super) fn lane_changes(lanes: &mut [Lane]) -> impl Iterator<Item = (Lane, Lane)> + '_ {
+    lanes.sort_by_key(|row| (row.flight, row.time_us));
+    lanes
+        .windows(2)
+        .map(|pair| (pair[0], pair[1]))
+        .filter(|(before, after)| before.flight == after.flight && before.lane != after.lane)
 }
 
 /// Statistics of one innovation test ratio.
@@ -216,7 +286,8 @@ pub struct EkfReport {
     pub ratios: Option<Ratios>,
     /// Status flags of the graded samples.
     pub flags: Option<StatusFlags>,
-    /// Changes of the primary core.
+    /// Changes of the primary core. In a log joined from several flights,
+    /// those of the flight with the most.
     pub lane_switches: u64,
     /// Figures per core.
     pub cores: Vec<CoreReport>,
@@ -316,59 +387,179 @@ fn flags<'a>(samples: impl Iterator<Item = &'a EkfSample>) -> StatusFlags {
     out
 }
 
-/// Changes of the primary core, from the `PI` of every record.
-///
-/// The records of the primary core alone are not enough: when the core that
-/// takes over is not in the log, they just stop. Records are compared within
-/// one flight, so two joined flights on different lanes are not a change.
-fn lane_switches(cores: &[(u8, Blocks<'_>)]) -> u64 {
-    let mut lanes: Vec<(u32, u64, i64)> = Vec::new();
-    for (_, blocks) in cores {
-        let mut clock = FlightClock::default();
-        for sample in blocks.iter().flatten() {
-            let flight = clock.flight_at(sample.t_us);
-            if let Some(lane) = sample.pi.filter(|lane| *lane >= 0) {
-                lanes.push((flight, sample.t_us, lane));
-            }
+/// Changes of the primary core in the flight that has the most of them.
+/// Two flights with two changes each are not one with four.
+fn lane_switches(lanes: &mut [Lane], only: Option<&BTreeSet<u32>>) -> u64 {
+    let mut most = 0;
+    let mut current = (0, 0);
+    for (_, after) in lane_changes(lanes) {
+        if only.is_some_and(|only| !only.contains(&after.flight)) {
+            continue;
         }
+        if current.0 != after.flight {
+            current = (after.flight, 0);
+        }
+        current.1 += 1;
+        most = most.max(current.1);
     }
-    lanes.sort_by_key(|row| (row.0, row.1));
-    lanes
-        .windows(2)
-        .filter(|w| w[0].0 == w[1].0 && w[0].2 != w[1].2)
-        .count() as u64
+    most
 }
 
 /// Builds the estimator section from the collected samples.
+///
+/// The cores come without the order in which their records were logged, so
+/// flights joined in one log are told apart by the clock of each core.
 pub fn analyze(family: Option<EkfFamily>, cores: &EkfCores) -> EkfReport {
-    let cores: Vec<(u8, Blocks<'_>)> = cores
+    let mut lanes = Vec::new();
+    let cores: Vec<CoreSamples<'_>> = cores
         .iter()
-        .map(|(&core, samples)| (core, std::slice::from_ref(samples)))
+        .map(|(&core, samples)| {
+            let mut clock = FlightClock::default();
+            let mut runs = FlightRuns::default();
+            for sample in samples {
+                let flight = clock.flight_at(sample.t_us);
+                runs.push(flight);
+                if let Some(lane) = sample.pi.filter(|lane| *lane >= 0) {
+                    lanes.push(Lane {
+                        flight,
+                        time_us: Some(sample.t_us),
+                        lane,
+                    });
+                }
+            }
+            CoreSamples {
+                core,
+                blocks: std::slice::from_ref(samples),
+                runs: Cow::Owned(runs),
+                only: None,
+            }
+        })
         .collect();
-    analyze_blocks(family, &cores)
+    analyze_cores(family, &cores, &mut lanes)
 }
 
-/// [`analyze`] on the blocks `health` collects.
-pub(crate) fn analyze_collected(
+/// What `health` collects from the records of one EKF generation.
+#[derive(Debug, Default)]
+pub(crate) struct EkfLog {
+    pub(crate) cores: BTreeMap<u8, SampleBlocks>,
+    /// The primary core named by every record, in log order. The triage
+    /// timeline reads it too.
+    pub(crate) lanes: Vec<Lane>,
+}
+
+impl EkfLog {
+    /// Samples per flight, over all cores.
+    fn flights(&self) -> BTreeMap<u32, usize> {
+        let mut counts = BTreeMap::new();
+        for samples in self.cores.values() {
+            samples.runs.count(&mut counts);
+        }
+        counts
+    }
+
+    fn analyze(&mut self, family: EkfFamily, only: Option<&BTreeSet<u32>>) -> EkfReport {
+        let cores: Vec<CoreSamples<'_>> = self
+            .cores
+            .iter()
+            .map(|(&core, samples)| CoreSamples {
+                core,
+                blocks: &samples.blocks,
+                runs: Cow::Borrowed(&samples.runs),
+                only,
+            })
+            .collect();
+        analyze_cores(Some(family), &cores, &mut self.lanes)
+    }
+}
+
+/// The report on what `health` collected. EKF3 is preferred within a
+/// flight; a joined flight that only logged EKF2 is graded on its own and
+/// is reported if it is worse.
+pub(crate) fn analyze_collected(xkf: &mut EkfLog, nkf: &mut EkfLog) -> EkfReport {
+    let with_xkf = xkf.flights();
+    if with_xkf.is_empty() {
+        return nkf.analyze(EkfFamily::Nkf, None);
+    }
+    let report = xkf.analyze(EkfFamily::Xkf, None);
+    let only_nkf: BTreeSet<u32> = nkf
+        .flights()
+        .into_iter()
+        .filter(|(flight, samples)| {
+            *samples >= MIN_FLIGHT_SAMPLES && !with_xkf.contains_key(flight)
+        })
+        .map(|(flight, _)| flight)
+        .collect();
+    if !only_nkf.is_empty() {
+        let other = nkf.analyze(EkfFamily::Nkf, Some(&only_nkf));
+        if other.verdict > report.verdict {
+            return other;
+        }
+    }
+    report
+}
+
+/// The records to grade: those written by whichever core was primary at the
+/// time, or by the first core of a flight that does not say. Sorted by
+/// flight and time, with the name of the selection.
+fn select<'a>(cores: &'a [CoreSamples<'_>]) -> (Vec<(u32, &'a EkfSample)>, &'static str) {
+    /// What decides the selection within one flight.
+    struct Flight {
+        first_core: u8,
+        samples: usize,
+        has_primary: bool,
+    }
+    let is_primary = |core: u8, sample: &EkfSample| sample.pi == Some(i64::from(core));
+    let mut flights: BTreeMap<u32, Flight> = BTreeMap::new();
+    for samples in cores {
+        for (flight, sample) in samples.iter() {
+            let entry = flights.entry(flight).or_insert(Flight {
+                first_core: samples.core,
+                samples: 0,
+                has_primary: false,
+            });
+            entry.samples += 1;
+            entry.has_primary |= is_primary(samples.core, sample);
+        }
+    }
+    let any_primary = flights.values().any(|flight| flight.has_primary);
+    // References, not copies: 16 bytes per sample instead of 80.
+    let mut graded: Vec<(u32, &EkfSample)> = Vec::new();
+    for samples in cores {
+        graded.extend(samples.iter().filter(|(flight, sample)| {
+            let Some(flight) = flights.get(flight) else {
+                return false;
+            };
+            if flight.has_primary {
+                return is_primary(samples.core, sample);
+            }
+            // A few records on their own are a damaged timestamp, and may
+            // well come from a core that is not the primary one.
+            samples.core == flight.first_core
+                && (!any_primary || flight.samples >= MIN_FLIGHT_SAMPLES)
+        }));
+    }
+    graded.sort_by_key(|(flight, sample)| (*flight, sample.t_us));
+    let selection = if any_primary {
+        "primary_core"
+    } else {
+        "first_core"
+    };
+    (graded, selection)
+}
+
+/// The analysis. Cores in ascending order, `lanes` in log order.
+fn analyze_cores(
     family: Option<EkfFamily>,
-    cores: &BTreeMap<u8, SampleBlocks>,
+    cores: &[CoreSamples<'_>],
+    lanes: &mut [Lane],
 ) -> EkfReport {
-    let cores: Vec<(u8, Blocks<'_>)> = cores
-        .iter()
-        .map(|(&core, samples)| (core, samples.blocks.as_slice()))
-        .collect();
-    analyze_blocks(family, &cores)
-}
-
-/// The analysis, on each core's samples in blocks, cores in ascending order.
-fn analyze_blocks(family: Option<EkfFamily>, cores: &[(u8, Blocks<'_>)]) -> EkfReport {
     let thresholds = EkfThresholds {
         innovation_ratio: INNOVATION_LIMIT,
         lane_switches: LANE_SWITCH_LIMIT,
         fault_fail_mask: FAULT_FAIL_MASK,
         fault_warn_mask: FAULT_WARN_MASK,
     };
-    let total: usize = cores.iter().map(|(_, blocks)| sample_count(blocks)).sum();
+    let total: usize = cores.iter().map(|samples| samples.iter().count()).sum();
     let Some(family) = family.filter(|_| total > 0) else {
         return EkfReport {
             verdict: Verdict::NoData,
@@ -387,43 +578,22 @@ fn analyze_blocks(family: Option<EkfFamily>, cores: &[(u8, Blocks<'_>)]) -> EkfR
 
     let core_reports: Vec<CoreReport> = cores
         .iter()
-        .map(|&(core, blocks)| (core, blocks, sample_count(blocks)))
-        .filter(|&(_, _, len)| len > 0)
-        .map(|(core, blocks, len)| CoreReport {
-            core,
+        .map(|samples| (samples, samples.iter().count()))
+        .filter(|&(_, len)| len > 0)
+        .map(|(samples, len)| CoreReport {
+            core: samples.core,
             samples: len,
-            ratios: ratios(blocks.iter().flatten(), len),
-            flags: flags(blocks.iter().flatten()),
+            ratios: ratios(samples.iter().map(|(_, sample)| sample), len),
+            flags: flags(samples.iter().map(|(_, sample)| sample)),
         })
         .collect();
 
-    let lane_switches = lane_switches(cores);
+    let lane_switches = lane_switches(lanes, cores.first().and_then(|samples| samples.only));
+    let (graded_samples, selection) = select(cores);
+    let primary = graded_samples.iter().map(|(_, sample)| *sample);
 
-    // Grade the records written by whichever core was primary at the time.
-    // References, not copies: 8 bytes per sample instead of 80.
-    let mut primary: Vec<&EkfSample> = cores
-        .iter()
-        .flat_map(|&(core, blocks)| {
-            blocks
-                .iter()
-                .flatten()
-                .filter(move |s| s.pi == Some(i64::from(core)))
-        })
-        .collect();
-    let selection = if primary.is_empty() {
-        primary = cores
-            .iter()
-            .find(|(_, blocks)| sample_count(blocks) > 0)
-            .map(|(_, blocks)| blocks.iter().flatten().collect())
-            .unwrap_or_default();
-        "first_core"
-    } else {
-        primary.sort_by_key(|s| s.t_us);
-        "primary_core"
-    };
-
-    let graded = ratios(primary.iter().copied(), primary.len());
-    let graded_flags = flags(primary.iter().copied());
+    let graded = ratios(primary.clone(), graded_samples.len());
+    let graded_flags = flags(primary);
     let named = [
         ("velocity (SV)", graded.sv),
         ("position (SP)", graded.sp),
@@ -475,7 +645,7 @@ fn analyze_blocks(family: Option<EkfFamily>, cores: &[(u8, Blocks<'_>)]) -> EkfR
         verdict,
         reasons,
         source: Some(family.message()),
-        samples: primary.len(),
+        samples: graded_samples.len(),
         selection: Some(selection),
         max_ratio,
         ratios: max_ratio.map(|_| graded),
@@ -522,7 +692,7 @@ mod tests {
         };
         let per_core = BLOCK_SAMPLES + BLOCK_SAMPLES / 2 + 7;
         let mut vecs = EkfCores::new();
-        let mut blocks: BTreeMap<u8, SampleBlocks> = BTreeMap::new();
+        let mut blocks = EkfLog::default();
         for i in 0..per_core as u64 {
             // The primary core changes every 1000 records.
             let primary = (i / 1000 % 3) as i64;
@@ -545,17 +715,22 @@ mod tests {
                     pi: (r % 11 != 0).then_some(primary),
                 };
                 vecs.entry(core).or_default().push(s);
-                blocks.entry(core).or_default().push(s);
+                blocks.cores.entry(core).or_default().push(0, s);
+                blocks.lanes.extend(s.pi.map(|lane| Lane {
+                    flight: 0,
+                    time_us: Some(s.t_us),
+                    lane,
+                }));
             }
         }
         // No block grows past its size: nothing doubles or copies.
-        for samples in blocks.values() {
+        for samples in blocks.cores.values() {
             assert_eq!(samples.blocks.len(), 2);
             assert!(samples.blocks.iter().all(|b| b.capacity() <= BLOCK_SAMPLES));
         }
         let json = |r: &EkfReport| serde_json::to_string(r).unwrap();
         let from_vecs = analyze(Some(EkfFamily::Xkf), &vecs);
-        let from_blocks = analyze_collected(Some(EkfFamily::Xkf), &blocks);
+        let from_blocks = analyze_collected(&mut blocks, &mut EkfLog::default());
         assert_eq!(json(&from_vecs), json(&from_blocks));
         assert_eq!(from_blocks.selection, Some("primary_core"));
         assert!(from_blocks.lane_switches > 0);
@@ -564,14 +739,13 @@ mod tests {
         for samples in vecs.values_mut() {
             samples.iter_mut().for_each(|s| s.pi = None);
         }
-        let mut blocks: BTreeMap<u8, SampleBlocks> = BTreeMap::new();
+        let mut blocks = EkfLog::default();
         for (&core, samples) in &vecs {
-            samples
-                .iter()
-                .for_each(|s| blocks.entry(core).or_default().push(*s));
+            let collected = blocks.cores.entry(core).or_default();
+            samples.iter().for_each(|s| collected.push(0, *s));
         }
         let from_vecs = analyze(Some(EkfFamily::Nkf), &vecs);
-        let from_blocks = analyze_collected(Some(EkfFamily::Nkf), &blocks);
+        let from_blocks = analyze_collected(&mut EkfLog::default(), &mut blocks);
         assert_eq!(json(&from_vecs), json(&from_blocks));
         assert_eq!(from_blocks.selection, Some("first_core"));
     }

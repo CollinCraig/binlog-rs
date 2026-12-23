@@ -22,8 +22,8 @@ use crate::common::{
 };
 use crate::names::Vehicle;
 
-use battery::{BatteryProfile, BatteryReport, BatterySeries};
-use ekf::{EkfFamily, EkfReport, EkfSample, SampleBlocks};
+use battery::{BatteryLog, BatteryProfile, BatteryReport};
+use ekf::{EkfFamily, EkfLog, EkfReport, EkfSample, Lane};
 use vibration::{AccelSeries, VibeAcc, VibrationReport};
 
 /// Options of the health command.
@@ -106,34 +106,46 @@ pub struct HealthReport {
 /// again, not a record slightly out of order.
 const CLOCK_RESTART_US: u64 = 1_000_000;
 
+/// Fewer samples than this are not graded as a flight of their own: a few
+/// records with a damaged timestamp look like a short flight.
+const MIN_FLIGHT_SAMPLES: usize = 10;
+
 /// Numbers the flights of a log by their clock.
 ///
 /// Timestamps count from boot, so in a file joined from two flights they
 /// start again. Sorted by time alone the flights interleave, and a sample is
-/// compared with one from the other flight. Series are sorted by flight and
-/// then by time instead.
+/// compared with one from the other flight. One clock follows the records of
+/// every graded message in log order, so a flight has the same number in all
+/// of them, and each check looks at one flight at a time.
 ///
-/// If the stamp after a jump is back where the clock was before it, the one
-/// in between was damaged and the flight goes on.
+/// If the clock is soon back where it was before a jump, the stamps in
+/// between were damaged and the flight goes on.
 #[derive(Debug, Default)]
 struct FlightClock {
     flight: u32,
     last_us: Option<u64>,
-    /// Flight and time before a jump, until the next stamp settles it.
-    before_jump: Option<(u32, u64)>,
+    /// Flight and time before the latest jumps, and the stamps seen since.
+    before_jump: Vec<(u32, u64, u32)>,
     restarts: u32,
 }
+
+/// Stamps after a jump within which the clock can still come back.
+const DAMAGED_STAMPS: u32 = 8;
 
 impl FlightClock {
     /// The flight of the next record, in log order.
     fn flight_at(&mut self, time_us: u64) -> u32 {
         let near = |stamp: u64| stamp.abs_diff(time_us) <= CLOCK_RESTART_US;
-        let before = self.before_jump.take();
+        self.before_jump.retain_mut(|(_, _, age)| {
+            *age += 1;
+            *age <= DAMAGED_STAMPS + 1
+        });
         if let Some(last) = self.last_us.filter(|last| !near(*last)) {
-            if let Some((flight, _)) = before.filter(|(_, stamp)| near(*stamp)) {
-                self.flight = flight;
+            if let Some(index) = self.before_jump.iter().rposition(|jump| near(jump.1)) {
+                self.flight = self.before_jump[index].0;
+                self.before_jump.truncate(index);
             } else {
-                self.before_jump = Some((self.flight, last));
+                self.before_jump.push((self.flight, last, 0));
                 if time_us < last {
                     self.restarts = self.restarts.wrapping_add(1);
                     self.flight = self.restarts;
@@ -224,6 +236,10 @@ enum Kind {
 struct Plan {
     time: Option<TimeField>,
     kind: Kind,
+    /// The column that names the primary EKF core.
+    lane: Option<(EkfFamily, usize)>,
+    /// The timestamps drive the [`FlightClock`].
+    clocked: bool,
 }
 
 /// Old logs store volts and amps as integers in hundredths.
@@ -305,9 +321,20 @@ impl Plan {
             "CUR2" => bat(false, 1),
             _ => None,
         };
+        let family = match format.name() {
+            "XKF4" | "XKF9" => Some(EkfFamily::Xkf),
+            "NKF4" | "NKF9" => Some(EkfFamily::Nkf),
+            _ => None,
+        };
+        let lane = family.zip(index("PI"));
+        let kind = kind.unwrap_or(Kind::Other);
         Self {
             time: TimeField::find(format),
-            kind: kind.unwrap_or(Kind::Other),
+            kind,
+            lane,
+            clocked: lane.is_some()
+                || format.name() == "MAG"
+                || !matches!(kind, Kind::Other | Kind::Msg { .. }),
         }
     }
 }
@@ -320,10 +347,11 @@ struct Collected {
     firmware: Option<String>,
     vibe: BTreeMap<u8, VibeAcc>,
     accel: BTreeMap<(&'static str, u8), AccelSeries>,
-    xkf: BTreeMap<u8, SampleBlocks>,
-    nkf: BTreeMap<u8, SampleBlocks>,
-    bat: BatterySeries,
-    curr: BatterySeries,
+    clock: FlightClock,
+    xkf: EkfLog,
+    nkf: EkfLog,
+    bat: BatteryLog,
+    curr: BatteryLog,
     triage: triage::Collector,
 }
 
@@ -341,7 +369,24 @@ fn collect(reader: &mut Reader<'_>) -> Collected {
         if let Some(stamp) = stamp {
             out.time.add(stamp);
         }
-        out.triage.observe(&record, stamp);
+        let flight = match stamp {
+            Some(stamp) if plan.clocked => out.clock.flight_at(stamp),
+            _ => out.clock.flight,
+        };
+        out.triage.observe(&record, stamp, flight);
+        if let Some((family, index)) = plan.lane {
+            if let Some(lane) = record.i64(index).filter(|lane| *lane >= 0) {
+                let log = match family {
+                    EkfFamily::Xkf => &mut out.xkf,
+                    EkfFamily::Nkf => &mut out.nkf,
+                };
+                log.lanes.push(Lane {
+                    flight,
+                    time_us: stamp,
+                    lane,
+                });
+            }
+        }
         let stamp = stamp.unwrap_or(0);
         let float = |index: usize| record.f64(index).map_or(f64::NAN, within_f32);
         let optional = |index: Option<usize>| index.map_or(f64::NAN, float);
@@ -418,11 +463,14 @@ fn collect(reader: &mut Reader<'_>) -> Collected {
                     ss: bits(ss),
                     pi: pi.and_then(|i| record.i64(i)),
                 };
-                let cores = match family {
+                let log = match family {
                     EkfFamily::Xkf => &mut out.xkf,
                     EkfFamily::Nkf => &mut out.nkf,
                 };
-                cores.entry(core.read(&record)).or_default().push(sample);
+                log.cores
+                    .entry(core.read(&record))
+                    .or_default()
+                    .push(flight, sample);
             }
             Kind::Bat {
                 is_bat,
@@ -435,8 +483,9 @@ fn collect(reader: &mut Reader<'_>) -> Collected {
                 curr_scale,
             } => {
                 if instance.read(&record) == 0 {
-                    let series = if is_bat { &mut out.bat } else { &mut out.curr };
-                    series.push(
+                    let log = if is_bat { &mut out.bat } else { &mut out.curr };
+                    log.push(
+                        flight,
                         stamp as f64 / 1e6,
                         float(volt) * volt_scale,
                         optional(curr) * curr_scale,
@@ -453,26 +502,22 @@ fn collect(reader: &mut Reader<'_>) -> Collected {
 /// Reads a log image and builds its health report.
 pub fn analyze(data: &[u8], path: &str, options: &HealthOptions) -> HealthReport {
     let mut reader = Reader::new(data);
-    let collected = collect(&mut reader);
+    let mut collected = collect(&mut reader);
     let stats = reader.stats();
 
     let vibration = vibration::analyze(&collected.vibe, &collected.accel);
-    let (family, cores) = if collected.xkf.values().any(|s| !s.is_empty()) {
-        (Some(EkfFamily::Xkf), &collected.xkf)
-    } else if collected.nkf.values().any(|s| !s.is_empty()) {
-        (Some(EkfFamily::Nkf), &collected.nkf)
-    } else {
-        (None, &collected.xkf)
-    };
-    let ekf = ekf::analyze_collected(family, cores);
-    let (series, source) = if collected.bat.is_empty() {
-        (&collected.curr, "CURR")
-    } else {
-        (&collected.bat, "BAT")
-    };
-    let battery = battery::analyze(series, &options.profile, options.cells, source, 0);
+    let ekf = ekf::analyze_collected(&mut collected.xkf, &mut collected.nkf);
+    let battery = battery::analyze_collected(
+        &collected.bat,
+        &collected.curr,
+        &options.profile,
+        options.cells,
+    );
 
-    let triage = collected.triage.finish(collected.vehicle);
+    let triage = collected.triage.finish(
+        collected.vehicle,
+        [&mut collected.xkf.lanes, &mut collected.nkf.lanes],
+    );
     let verdicts = Verdicts {
         vibration: vibration.verdict,
         ekf: ekf.verdict,
@@ -1107,6 +1152,17 @@ mod tests {
         // One damaged stamp, low or high, does not end the flight.
         assert_eq!(flights(&[8 * s, 0, 8 * s + 9, 9 * s]), [0, 1, 0, 0]);
         assert_eq!(flights(&[8 * s, u64::MAX, 8 * s + 9, 9 * s]), [0; 4]);
+        // Nor do a few in a row, but the clock cannot come back later on.
+        assert_eq!(
+            flights(&[8 * s, 0, u64::MAX, 3 * s, 8 * s + 9]),
+            [0, 1, 1, 2, 0]
+        );
+        let long: Vec<u64> = [8 * s]
+            .into_iter()
+            .chain((0..20).map(|i| i * s / 10))
+            .chain([8 * s + 9, 9 * s])
+            .collect();
+        assert_eq!(flights(&long)[1..], [1; 22]);
     }
 
     /// Until the `C` column, firmware wrote the second core as `NKF9` and
@@ -1134,6 +1190,143 @@ mod tests {
             assert_eq!(ekf.max_ratio, Some(3.0));
             assert_eq!(ekf.cores.len(), 2);
         }
+    }
+
+    /// A log with the layouts of [`joined`] and nothing else.
+    fn joined_log() -> LogBuilder {
+        let mut log = LogBuilder::new();
+        for (id, name, format, columns) in [
+            (1, "XKF4", "QBccccHBHb", "TimeUS,C,SV,SP,SH,SM,FS,TS,SS,PI"),
+            (2, "NKF4", "QccccHBHb", "TimeUS,SV,SP,SH,SM,FS,TS,SS,PI"),
+            (3, "BAT", "Qff", "TimeUS,Volt,Curr"),
+            (4, "CURR", "Qff", "TimeUS,Volt,Curr"),
+        ] {
+            log.add_format(id, name, format, columns).unwrap();
+        }
+        log
+    }
+
+    /// Adds the records of one tick: its number and time.
+    type Tick<'a> = &'a dyn Fn(&mut LogBuilder, u64, Val<'static>);
+
+    /// The verdict of flights on their own and joined into one log. Each
+    /// flight adds the records of 80 ticks at 10 Hz from 1 s on.
+    fn joined(flights: &[Tick<'_>]) -> (Vec<HealthReport>, HealthReport) {
+        let write = |flights: &[Tick<'_>]| {
+            let mut log = joined_log();
+            for flight in flights {
+                for i in 0..80 {
+                    flight(&mut log, i, Val::UInt(1_000_000 + i * 100_000));
+                }
+            }
+            analyze(&log.finish(), "f.bin", &HealthOptions::default())
+        };
+        (
+            flights.iter().map(|flight| write(&[*flight])).collect(),
+            write(flights),
+        )
+    }
+
+    fn ekf_row(log: &mut LogBuilder, id: u8, time: Val<'static>, core: u64, sv: f64, lane: i64) {
+        let mut row = vec![time];
+        if id == 1 {
+            row.push(Val::UInt(core));
+        }
+        row.extend([sv, 0.1, 0.1, 0.1].map(Val::Float));
+        row.extend([Val::UInt(0), Val::UInt(0), Val::UInt(1), Val::Int(lane)]);
+        log.add_record(id, &row).unwrap();
+    }
+
+    /// Each core used to number the flights by itself: core 1 was first
+    /// seen in the second flight and took part in the first.
+    #[test]
+    fn joined_flights_with_different_cores_are_no_lane_change() {
+        let (alone, both) = joined(&[
+            &|log, _, time| ekf_row(log, 1, time, 0, 0.1, 0),
+            &|log, _, time| {
+                ekf_row(log, 1, time, 0, 0.1, 1);
+                ekf_row(log, 1, time, 1, 0.1, 1);
+            },
+        ]);
+        assert!(alone.iter().all(|r| r.ekf.verdict == Verdict::Pass));
+        assert_eq!(both.ekf.lane_switches, 0);
+        assert_eq!(both.ekf.verdict, Verdict::Pass, "{:?}", both.ekf.reasons);
+        assert_eq!(both.triage.timeline, Verdict::Pass);
+        assert_eq!(both.ekf.samples, 160);
+    }
+
+    /// EKF3 records in one flight used to hide the EKF2 records of another,
+    /// and a primary core in one flight the only core of another.
+    #[test]
+    fn a_joined_flight_does_not_hide_the_ekf_of_another() {
+        let (alone, both) = joined(&[
+            &|log, _, time| ekf_row(log, 1, time, 0, 0.1, 0),
+            &|log, _, time| ekf_row(log, 2, time, 0, 1.5, 0),
+        ]);
+        assert_eq!(alone[0].ekf.verdict, Verdict::Pass);
+        assert_eq!(both.ekf.verdict, Verdict::Fail);
+        assert_eq!(both.ekf.source, Some("NKF4"));
+        assert_eq!(both.ekf.samples, 80);
+
+        let (alone, both) = joined(&[
+            &|log, _, time| ekf_row(log, 1, time, 0, 0.1, 0),
+            // The primary core 1 is not in the log.
+            &|log, _, time| ekf_row(log, 1, time, 0, 1.5, 1),
+        ]);
+        assert_eq!(alone[1].ekf.verdict, Verdict::Fail);
+        assert_eq!(both.ekf.verdict, Verdict::Fail);
+    }
+
+    fn battery_row(log: &mut LogBuilder, id: u8, time: Val<'static>, volt: f64, curr: f64) {
+        log.add_record(id, &[time, Val::Float(volt), Val::Float(curr)])
+            .unwrap();
+    }
+
+    /// The resting voltage came from the first flight, so the sag of the
+    /// second was measured from a pack that was already down.
+    #[test]
+    fn sag_is_measured_within_one_flight() {
+        let amps = |i: u64| if i < 15 { 0.4 } else { 2.0 };
+        let (alone, both) = joined(&[
+            &|log, i, time| battery_row(log, 3, time, 15.2, amps(i)),
+            &|log, i, time| {
+                battery_row(log, 3, time, if i < 15 { 16.6 } else { 15.1 }, amps(i));
+            },
+        ]);
+        assert_eq!(alone[0].battery.verdict, Verdict::Pass);
+        assert_eq!(alone[1].battery.verdict, Verdict::Warn);
+        assert_eq!(both.battery.verdict, Verdict::Warn);
+        assert_eq!(both.battery.sag, alone[1].battery.sag);
+        // Without `CurrTot` the current is integrated, and going back in
+        // time used to take charge away.
+        assert_eq!(both.battery.consumed_mah, alone[1].battery.consumed_mah);
+        assert!(both.battery.consumed_mah.unwrap() > 0.0);
+        assert!(both.battery.notes[0].contains("holds 2 flights"));
+    }
+
+    /// `BAT` records in one flight used to hide the `CURR` records of
+    /// another, from the battery check and from the triage.
+    #[test]
+    fn a_flight_with_bat_does_not_hide_one_with_curr() {
+        let healthy = |log: &mut LogBuilder, _: u64, time: Val<'static>| {
+            battery_row(log, 3, time, 16.5, 10.0);
+        };
+        let older = |log: &mut LogBuilder, i: u64, time: Val<'static>| {
+            battery_row(log, 4, time, if i < 40 { 16.5 } else { 12.3 }, 10.0);
+        };
+        for flights in [[&healthy as _, &older as _], [&older as _, &healthy as _]] {
+            let (_, both) = joined(&flights);
+            assert_eq!(both.battery.verdict, Verdict::Fail);
+            assert_eq!(both.battery.source, Some("CURR"));
+            assert_eq!(both.triage.voltage_dips, Verdict::Fail);
+        }
+        // Within one flight `BAT` is still the one that counts.
+        let (alone, _) = joined(&[&|log, i, time| {
+            healthy(log, i, time);
+            older(log, i, time);
+        }]);
+        assert_eq!(alone[0].battery.verdict, Verdict::Pass);
+        assert_eq!(alone[0].triage.voltage_dips, Verdict::Pass);
     }
 
     /// Doubles past the range of an `f32` were infinite as accelerometer

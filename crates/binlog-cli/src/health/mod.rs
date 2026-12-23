@@ -560,7 +560,7 @@ pub fn render_text(report: &HealthReport) -> String {
     for reason in &e.reasons {
         let _ = writeln!(out, "  ! {reason}");
     }
-    if let (Some(source), Some(ratios), Some(flags)) = (e.source, &e.ratios, &e.flags) {
+    if let (Some(source), Some(flags)) = (e.source, &e.flags) {
         let _ = writeln!(
             out,
             "  {source} ({}, {} samples), lane switches {}",
@@ -569,12 +569,15 @@ pub fn render_text(report: &HealthReport) -> String {
             e.lane_switches
         );
         for (name, r) in [
-            ("SV velocity", ratios.sv),
-            ("SP position", ratios.sp),
-            ("SH height", ratios.sh),
-            ("SM magnetometer", ratios.sm),
+            ("SV velocity", e.ratios.and_then(|r| r.sv)),
+            ("SP position", e.ratios.and_then(|r| r.sp)),
+            ("SH height", e.ratios.and_then(|r| r.sh)),
+            ("SM magnetometer", e.ratios.and_then(|r| r.sm)),
         ] {
-            let _ = writeln!(out, "    {name:<16} peak {:.3}  p95 {:.3}", r.peak, r.p95);
+            let _ = match r {
+                Some(r) => writeln!(out, "    {name:<16} peak {:.3}  p95 {:.3}", r.peak, r.p95),
+                None => writeln!(out, "    {name:<16} n/a (no finite value)"),
+            };
         }
         let _ = writeln!(
             out,

@@ -125,17 +125,29 @@ pub struct RatioStats {
     pub t_peak_s: f64,
 }
 
-/// The four innovation test ratios.
+/// The four innovation test ratios. A ratio without a single finite value is
+/// `None`: nothing was measured, which is not the same as a ratio of zero.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Ratios {
     /// Velocity (`SV`).
-    pub sv: RatioStats,
+    pub sv: Option<RatioStats>,
     /// Position (`SP`).
-    pub sp: RatioStats,
+    pub sp: Option<RatioStats>,
     /// Height (`SH`).
-    pub sh: RatioStats,
+    pub sh: Option<RatioStats>,
     /// Magnetometer (`SM`).
-    pub sm: RatioStats,
+    pub sm: Option<RatioStats>,
+}
+
+impl Ratios {
+    /// Highest value of the four ratios, `None` if none was measured.
+    fn max_peak(&self) -> Option<f64> {
+        [self.sv, self.sp, self.sh, self.sm]
+            .into_iter()
+            .flatten()
+            .map(|stats| stats.peak)
+            .reduce(f64::max)
+    }
 }
 
 /// Status flags over a set of samples.
@@ -195,9 +207,11 @@ pub struct EkfReport {
     /// How the graded samples were chosen: `"primary_core"` (records where
     /// the core equals `PI`) or `"first_core"`.
     pub selection: Option<&'static str>,
-    /// Highest innovation test ratio of the graded samples.
+    /// Highest innovation test ratio of the graded samples, absent if none
+    /// of them holds a finite ratio.
     pub max_ratio: Option<f64>,
-    /// Innovation test ratios of the graded samples.
+    /// Innovation test ratios of the graded samples, absent if none of them
+    /// holds a finite ratio.
     pub ratios: Option<Ratios>,
     /// Status flags of the graded samples.
     pub flags: Option<StatusFlags>,
@@ -226,13 +240,13 @@ fn unwrap_ratio(value: f64) -> f64 {
     }
 }
 
-/// Statistics of one ratio. `values` is scratch space for the percentile,
+/// Statistics of one ratio, `None` without a finite value. `values` is scratch space for the percentile,
 /// shared by the four ratios so that it is allocated once.
 fn ratio_stats<'a>(
     samples: impl Iterator<Item = &'a EkfSample>,
     values: &mut Vec<f64>,
     pick: impl Fn(&EkfSample) -> f64,
-) -> RatioStats {
+) -> Option<RatioStats> {
     values.clear();
     let mut peak = f64::NEG_INFINITY;
     let mut t_peak = 0u64;
@@ -250,20 +264,15 @@ fn ratio_stats<'a>(
         values.push(v);
     }
     if values.is_empty() {
-        return RatioStats {
-            peak: 0.0,
-            p95: 0.0,
-            mean: 0.0,
-            t_peak_s: 0.0,
-        };
+        return None;
     }
     let mean = sum / values.len() as f64;
-    RatioStats {
+    Some(RatioStats {
         peak: round_to(peak, 4),
         p95: round_to(percentile(values, 95.0).unwrap_or(peak), 4),
         mean: round_to(mean, 4),
         t_peak_s: round_to(t_peak as f64 / 1e6, 3),
-    }
+    })
 }
 
 /// The ratios of `len` samples. The samples are borrowed, never copied: a
@@ -399,11 +408,12 @@ fn analyze_blocks(family: Option<EkfFamily>, cores: &[(u8, Blocks<'_>)]) -> EkfR
         ("height (SH)", graded.sh),
         ("magnetometer (SM)", graded.sm),
     ];
-    let max_ratio = named.iter().map(|(_, r)| r.peak).fold(0.0, f64::max);
+    let max_ratio = graded.max_peak();
 
     let mut verdict = Verdict::Pass;
     let mut reasons = Vec::new();
     for (label, stats) in named {
+        let Some(stats) = stats else { continue };
         let v = INNOVATION_LIMIT.grade_high(stats.peak);
         if v > Verdict::Pass {
             reasons.push(format!(
@@ -434,8 +444,7 @@ fn analyze_blocks(family: Option<EkfFamily>, cores: &[(u8, Blocks<'_>)]) -> EkfR
     }
     verdict = verdict.max(v);
 
-    let measured = |s: &&EkfSample| [s.sv, s.sp, s.sh, s.sm].iter().any(|r| r.is_finite());
-    if verdict == Verdict::Pass && !primary.iter().any(measured) {
+    if verdict == Verdict::Pass && max_ratio.is_none() {
         verdict = Verdict::NoData;
         reasons.push(String::from("no finite innovation ratio in the records"));
     }
@@ -446,8 +455,8 @@ fn analyze_blocks(family: Option<EkfFamily>, cores: &[(u8, Blocks<'_>)]) -> EkfR
         source: Some(family.message()),
         samples: primary.len(),
         selection: Some(selection),
-        max_ratio: Some(round_to(max_ratio, 4)),
-        ratios: Some(graded),
+        max_ratio,
+        ratios: max_ratio.map(|_| graded),
         flags: Some(graded_flags),
         lane_switches,
         cores: core_reports,
@@ -569,10 +578,11 @@ mod tests {
         assert_eq!(report.max_ratio, Some(0.4));
         let r = report.ratios.unwrap();
         // numpy.percentile(arange(41) / 100, 95) == 0.38
-        assert_eq!((r.sv.peak, r.sv.p95, r.sv.mean), (0.4, 0.38, 0.2));
-        assert_eq!((r.sp.peak, r.sp.p95), (0.2, 0.19));
-        assert_eq!((r.sh.peak, r.sm.peak), (0.1, 0.04));
-        assert_eq!(r.sv.t_peak_s, 4.0);
+        let (sv, sp) = (r.sv.unwrap(), r.sp.unwrap());
+        assert_eq!((sv.peak, sv.p95, sv.mean), (0.4, 0.38, 0.2));
+        assert_eq!((sp.peak, sp.p95), (0.2, 0.19));
+        assert_eq!((r.sh.unwrap().peak, r.sm.unwrap().peak), (0.1, 0.04));
+        assert_eq!(sv.t_peak_s, 4.0);
         let f = report.flags.unwrap();
         assert_eq!(f.fault_status_or, 0);
         assert_eq!(
@@ -581,7 +591,7 @@ mod tests {
         );
         // The other core is reported but not graded.
         assert_eq!(report.cores.len(), 2);
-        assert_eq!(report.cores[1].ratios.sv.peak, 0.9);
+        assert_eq!(report.cores[1].ratios.sv.unwrap().peak, 0.9);
         assert_eq!(report.lane_switches, 0);
     }
 
@@ -652,7 +662,7 @@ mod tests {
         assert_eq!(report.verdict, Verdict::Warn);
         assert_eq!(report.samples, 20);
         // Graded: ten samples at 0.1 from core 0, then ten at 0.3 from core 1.
-        assert_eq!(report.ratios.unwrap().sv.peak, 0.3);
+        assert_eq!(report.ratios.unwrap().sv.unwrap().peak, 0.3);
         assert!(report.reasons[0].contains("1 primary core changes"));
     }
 
@@ -661,6 +671,37 @@ mod tests {
         let samples = (0..50).map(|i| sample(i, f64::NAN, Some(0))).collect();
         let report = analyze(Some(EkfFamily::Xkf), &cores(&[(0, samples)]));
         assert_eq!(report.verdict, Verdict::NoData);
+        // Nothing was measured, so there is no number to show or compare.
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json["max_ratio"].is_null(), "{json}");
+        assert!(json["ratios"].is_null(), "{json}");
+        for name in ["sv", "sp", "sh", "sm"] {
+            let core = &json["cores"][0]["ratios"];
+            assert!(core[name].is_null(), "{name}: {core}");
+        }
+        // The records themselves and their flags are still reported.
+        assert_eq!((report.samples, report.cores[0].samples), (50, 50));
+        assert_eq!(report.flags.unwrap().solution_status_last, 0x1ff);
+    }
+
+    /// One dead ratio must not read as zero beside three measured ones, and
+    /// a measured zero is still a measurement.
+    #[test]
+    fn a_single_ratio_that_is_all_nan_is_absent() {
+        let samples = (0..50)
+            .map(|i| EkfSample {
+                sh: f64::NAN,
+                sm: 0.0,
+                ..sample(i, 0.2, Some(0))
+            })
+            .collect();
+        let report = analyze(Some(EkfFamily::Xkf), &cores(&[(0, samples)]));
+        assert_eq!(report.verdict, Verdict::Pass);
+        assert_eq!(report.max_ratio, Some(0.2));
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json["ratios"]["sh"].is_null(), "{json}");
+        assert_eq!(json["ratios"]["sm"]["peak"], 0.0);
+        assert_eq!(json["ratios"]["sv"]["peak"], 0.2);
     }
 
     #[test]

@@ -449,7 +449,7 @@ const METRICS: &[MetricDef] = &[
         direction: Direction::HigherIsWorse,
         floor: 0.05,
         relative: true,
-        read: |s| Some(s.health.ekf.ratios?.sv.peak),
+        read: |s| Some(s.health.ekf.ratios?.sv?.peak),
     },
     MetricDef {
         id: "ekf.sp_peak",
@@ -457,7 +457,7 @@ const METRICS: &[MetricDef] = &[
         direction: Direction::HigherIsWorse,
         floor: 0.05,
         relative: true,
-        read: |s| Some(s.health.ekf.ratios?.sp.peak),
+        read: |s| Some(s.health.ekf.ratios?.sp?.peak),
     },
     MetricDef {
         id: "ekf.sh_peak",
@@ -465,7 +465,7 @@ const METRICS: &[MetricDef] = &[
         direction: Direction::HigherIsWorse,
         floor: 0.05,
         relative: true,
-        read: |s| Some(s.health.ekf.ratios?.sh.peak),
+        read: |s| Some(s.health.ekf.ratios?.sh?.peak),
     },
     MetricDef {
         id: "ekf.sm_peak",
@@ -473,7 +473,7 @@ const METRICS: &[MetricDef] = &[
         direction: Direction::HigherIsWorse,
         floor: 0.05,
         relative: true,
-        read: |s| Some(s.health.ekf.ratios?.sm.peak),
+        read: |s| Some(s.health.ekf.ratios?.sm?.peak),
     },
     MetricDef {
         id: "ekf.lane_switches",

@@ -91,6 +91,10 @@ section of a version as the notes of its GitHub Release.
   `FAILED_TO_INITIALISE` and graded as a warning. It is now a failsafe.
 - `health` passed vibration when every `VIBE` level was NaN. It now reports
   `no_data`.
+- EKF ratios that were NaN in every record were reported as `0`, and `diff`
+  compared that zero as a measurement. They are now `null` in the JSON, `n/a`
+  in the text and `not_comparable` in `diff`. In the library, the fields of
+  `Ratios` are now `Option<RatioStats>`.
 
 ## [0.2.0] - 2026-12-12
 

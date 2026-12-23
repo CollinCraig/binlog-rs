@@ -418,7 +418,9 @@ Bit 7 of `FS`
 (filter not initialized) is expected at start-up and is reported without
 affecting the verdict. The report includes peak, 95th percentile, mean, and
 peak time for each ratio, bitwise OR of `FS` and `TS`, and last/AND/OR of
-solution status `SS`.
+solution status `SS`. A ratio without a single finite value is `null` in the
+JSON and `n/a` in the text, never `0`. If that holds for all four, `ratios` and
+`max_ratio` are `null`. `binlog diff` lists such a ratio as `not_comparable`.
 
 ### Battery
 

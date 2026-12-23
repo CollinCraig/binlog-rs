@@ -1435,3 +1435,62 @@ fn diff_input_and_usage_errors() {
         assert!(stderr(&output).contains("USAGE:"));
     }
 }
+
+/// Ten seconds of `XKF4` with the four ratios at one constant value.
+fn ekf_log(ratio: f64) -> Vec<u8> {
+    let mut log = LogBuilder::new();
+    log.add_format(17, "XKF4", "QBffffHBIb", "TimeUS,C,SV,SP,SH,SM,FS,TS,SS,PI")
+        .unwrap();
+    for i in 0..100u64 {
+        let row = [
+            Val::UInt(1_000_000 + i * 100_000),
+            Val::UInt(0),
+            Val::Float(ratio),
+            Val::Float(ratio),
+            Val::Float(ratio),
+            Val::Float(ratio),
+            Val::UInt(0),
+            Val::UInt(0),
+            Val::UInt(0x1ff),
+            Val::Int(0),
+        ];
+        log.add_record(17, &row).unwrap();
+    }
+    log.finish()
+}
+
+/// Ratios that are NaN in every record were reported as zero, and `diff`
+/// compared the zero: a dead estimator log looked better than a good one.
+#[test]
+fn ekf_ratios_that_are_all_nan_are_absent_and_not_compared() {
+    let dead = TempFile::new("ekf-nan.bin", &ekf_log(f64::NAN));
+    let good = TempFile::new("ekf-good.bin", &ekf_log(0.3));
+
+    let ekf = &json(&binlog(&["health", dead.path(), "--json"]))["ekf"];
+    assert_eq!(ekf["verdict"], "no_data");
+    assert!(ekf["max_ratio"].is_null(), "{ekf}");
+    assert!(ekf["ratios"].is_null(), "{ekf}");
+    assert!(ekf["cores"][0]["ratios"]["sv"].is_null(), "{ekf}");
+    assert_eq!(ekf["samples"], 100);
+    let text = stdout(&binlog(&["health", dead.path()]));
+    assert!(text.contains("SV velocity      n/a"), "{text}");
+    assert!(!text.contains("peak 0.000"), "{text}");
+    assert!(text.contains("SS (solution) last 0x1ff"), "{text}");
+
+    for (a, b, absent) in [
+        (&good, &dead, "candidate"),
+        (&dead, &good, "baseline"),
+        (&dead, &dead, "candidate"),
+    ] {
+        let output = binlog(&["diff", a.path(), b.path(), "--json"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let report = json(&output);
+        for id in ["ekf.sv_peak", "ekf.sp_peak", "ekf.sh_peak", "ekf.sm_peak"] {
+            let metrics = report["metrics"].as_array().unwrap();
+            let metric = metrics.iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(metric["status"], "not_comparable", "{metric}");
+            assert!(metric[absent].is_null(), "{metric}");
+            assert!(metric["delta"].is_null(), "{metric}");
+        }
+    }
+}

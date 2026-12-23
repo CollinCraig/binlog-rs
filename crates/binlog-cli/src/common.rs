@@ -207,15 +207,19 @@ impl TimeField {
     ///
     /// In the `GPS` and `GPS2` messages of old logs `TimeMS` is the time of
     /// the GPS week, next to a `Week` column, and `T` is the time since
-    /// boot that `TimeMS` holds everywhere else.
+    /// boot that `TimeMS` holds everywhere else. Other messages keep
+    /// `TimeMS` as it is, whatever their other columns are called.
     pub fn find(format: &FormatDef) -> Option<Self> {
         if let Some(index) = format.field_index("TimeUS") {
             return Some(Self { index, scale: 1 });
         }
         let millis = format.field_index("TimeMS")?;
-        let index = match format.field_index("Week") {
-            Some(_) => format.field_index("T")?,
-            None => millis,
+        let week_time =
+            matches!(format.name(), "GPS" | "GPS2") && format.field_index("Week").is_some();
+        let index = if week_time {
+            format.field_index("T")?
+        } else {
+            millis
         };
         Some(Self { index, scale: 1000 })
     }

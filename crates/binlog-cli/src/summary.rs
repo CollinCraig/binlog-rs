@@ -961,6 +961,25 @@ mod tests {
         }
     }
 
+    /// Only the GPS messages have week time. A script can use the same
+    /// column names for something else.
+    #[test]
+    fn other_messages_with_a_week_column_keep_their_time() {
+        for (columns, name, time) in [
+            ("TimeMS,Week,T", "TST", 12_345_000),
+            ("TimeMS,Week,X", "TST", 12_345_000),
+            ("TimeMS,Week,T", "GPS", 42_000),
+            ("TimeMS,Week,T", "GPS2", 42_000),
+        ] {
+            let mut log = LogBuilder::new();
+            log.add_format(10, name, "IHI", columns).unwrap();
+            log.add_record(10, &[12_345, 2000, 42].map(Val::UInt))
+                .unwrap();
+            let report = summarize(&log.finish(), "script.bin");
+            assert_eq!(report.time.first_time_us, Some(time), "{name} {columns}");
+        }
+    }
+
     #[test]
     fn tally_counts_narrow_keys_exactly_and_pools_wide_ones() {
         let mut tally = Tally::<u64>::default();

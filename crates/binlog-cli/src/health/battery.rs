@@ -1580,6 +1580,52 @@ mod tests {
         }
     }
 
+    /// A pack that collapses at the end of a log, at a steady 10 A. `time` is
+    /// the time of a sample, and `damaged` replaces the times from `at` on.
+    fn collapse(time: impl Fn(usize) -> f64, at: usize, damaged: &[f64]) -> BatteryReport {
+        let mut series = BatterySeries::default();
+        for i in 0..20usize {
+            let t = i.checked_sub(at).and_then(|k| damaged.get(k));
+            let volt = 16.4 - (i as f64 - 15.0).max(0.0);
+            let t = t.copied().unwrap_or_else(|| time(i));
+            series.push(t, volt, 10.0, f64::NAN, f64::NAN);
+        }
+        analyze(&series, &lipo(), Some(4), "BAT", 0)
+    }
+
+    /// Three damaged timestamps that advance, or four equal ones, split the
+    /// flight. The end of it was too short to grade, and passed.
+    #[test]
+    fn a_run_of_damaged_timestamps_does_not_split_a_flight() {
+        let fast = |i: usize| 1.0 + 0.1 * i as f64;
+        let slow = |i: usize| 1.0 + i as f64;
+        let advancing = collapse(fast, 10, &[1e6, 1e6 + 0.1, 1e6 + 0.2]);
+        let equal = collapse(slow, 10, &[1e6; 4]);
+        for (report, clean, mah) in [
+            (advancing, collapse(fast, 0, &[]), 5.3),
+            (equal, collapse(slow, 0, &[]), 52.8),
+        ] {
+            assert_eq!(clean.verdict, Verdict::Fail);
+            assert_eq!(clean.consumed_mah, Some(mah));
+            assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+            assert_eq!(report.consumed_mah, Some(mah));
+            assert_eq!(report.samples, 20);
+        }
+    }
+
+    /// A timestamp of 0 right before a gap of 1.3 s in the log was taken for
+    /// a clock that starts again.
+    #[test]
+    fn a_damaged_timestamp_beside_a_gap_does_not_split_a_flight() {
+        let time = |i: usize| 10.0 + 0.1 * i as f64 + if i < 12 { 0.0 } else { 1.1 };
+        for damaged in [&[][..], &[0.0]] {
+            let report = collapse(time, 11, damaged);
+            assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+            assert_eq!(report.consumed_mah, Some(8.3));
+            assert_eq!(report.samples, 20);
+        }
+    }
+
     /// The clock of the second flight starts again, so all of it, landed on
     /// a used pack included, was within 5 s of the first sample.
     #[test]

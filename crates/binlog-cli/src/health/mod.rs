@@ -305,8 +305,15 @@ struct Collected {
 fn collect(reader: &mut Reader<'_>) -> Collected {
     let mut out = Collected::default();
     let mut plans: Vec<Option<Plan>> = Vec::new();
+    let mut defined = [false; 256];
     while let Some(record) = reader.next_record() {
         let format = record.format();
+        if format.name() == "FMT" {
+            let ty = record.u64(0).and_then(|ty| defined.get_mut(ty as usize));
+            if ty.is_some_and(|ty| std::mem::replace(ty, true)) {
+                out.clock.log_starts();
+            }
+        }
         let slot = format.serial() as usize;
         if slot >= plans.len() {
             plans.resize(slot + 1, None);
@@ -1306,6 +1313,37 @@ mod tests {
             let verdicts = reports.map(|report| report.ekf.verdict);
             let [pass, fail] = [Verdict::Pass, Verdict::Fail];
             assert_eq!(verdicts, [pass, fail, fail, fail], "{id}");
+        }
+    }
+
+    /// The second flight logs two records, then nothing for 18 s, and goes on
+    /// where the clock of the first one ended. The two records were taken for
+    /// damage, and the rest for the end of the first flight.
+    #[test]
+    fn an_early_gap_does_not_hide_a_joined_flight() {
+        let flight = |id: u8, sv: f64, seconds: &[u64]| {
+            let mut log = joined_log();
+            for s in seconds {
+                ekf_row(&mut log, id, Val::UInt(s * 1_000_000), 0, sv, 0);
+            }
+            log.finish()
+        };
+        let xkf = flight(1, 0.1, &(0..20).collect::<Vec<_>>());
+        let nkf = flight(
+            2,
+            2.0,
+            &[0, 1].into_iter().chain(19..39).collect::<Vec<_>>(),
+        );
+        let ekf = |bytes: &[u8]| analyze(bytes, "f.bin", &HealthOptions::default()).ekf;
+        assert_eq!(ekf(&xkf).verdict, Verdict::Pass);
+        for bytes in [
+            nkf.clone(),
+            [&xkf[..], &nkf[..]].concat(),
+            [&nkf[..], &xkf[..]].concat(),
+        ] {
+            let report = ekf(&bytes);
+            assert_eq!(report.verdict, Verdict::Fail);
+            assert_eq!((report.source, report.samples), (Some("NKF4"), 22));
         }
     }
 

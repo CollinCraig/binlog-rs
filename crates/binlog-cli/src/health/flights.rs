@@ -29,6 +29,8 @@ struct Segment {
     records: usize,
     /// Records later than the one before them.
     advances: usize,
+    /// Another log starts between the segment before this one and here.
+    joined: bool,
 }
 
 impl Segment {
@@ -59,12 +61,22 @@ fn second_largest(steps: impl Iterator<Item = i128>) -> i128 {
 #[derive(Debug, Default)]
 pub(crate) struct FlightClock {
     segments: Vec<Segment>,
+    /// A log started since the latest record.
+    joined: bool,
 }
 
 impl FlightClock {
+    /// Notes that a message type was defined again. Every log starts with
+    /// its definitions, so this is where a file was joined, and a clock that
+    /// jumps here is not damaged.
+    pub(crate) fn log_starts(&mut self) {
+        self.joined = true;
+    }
+
     /// The segment of a record with this timestamp. Call it once per record,
     /// in log order.
     pub(crate) fn segment_at(&mut self, time_us: u64) -> u32 {
+        let joined = std::mem::take(&mut self.joined);
         match self.segments.last_mut() {
             Some(open) if step(open.last, time_us).abs() <= JUMP_US => {
                 open.advances += usize::from(time_us > open.last);
@@ -76,6 +88,7 @@ impl FlightClock {
                 last: time_us,
                 records: 1,
                 advances: 0,
+                joined,
             }),
         }
         self.segment()
@@ -146,8 +159,9 @@ impl FlightClock {
     /// clock is soon back at `last` as if nothing had happened.
     ///
     /// A clock that starts again can also pass its old time, so both the way
-    /// out and the way back have to be out of the ordinary, and the records
-    /// in between must not run on like a flight.
+    /// out and the way back have to be out of the ordinary, and records from
+    /// an earlier time must not run on like a flight. Nor does a clock come
+    /// back from another log.
     fn excursion(&self, i: usize, last: u64, usual: i128) -> Option<usize> {
         let mut records = 0;
         let mut advances = 0;
@@ -156,19 +170,27 @@ impl FlightClock {
             let back = self.segments.get(end)?;
             let run = &self.segments[i..end];
             let tail = run[count - 1];
+            if back.joined || tail.joined {
+                return None;
+            }
             records += tail.records;
             advances += tail.advances;
-            if tail.advances >= 2 || (records > MAX_DAMAGED && advances > 0) {
+            let runs_on = tail.advances >= 2 && tail.first < last;
+            if runs_on || (records > MAX_DAMAGED && advances > 0) {
                 return None;
             }
             let usual = usual.max(regular_cadence(run)).max(self.cadence_after(end));
             let abnormal = |step: i128| step < 0 || step > JUMP_US.max(ABNORMAL * usual);
             let gap = step(last, back.first);
-            let resumes = gap >= -JUMP_US && gap <= JUMP_US.max((count as i128 + 1) * 2 * usual);
-            if resumes
-                && abnormal(step(last, run[0].first))
-                && abnormal(step(tail.last, back.first))
-            {
+            let missing = records.min(MAX_DAMAGED) as i128 + 1;
+            // One early record can also sit next to a gap in the log. Then
+            // the clock is still far closer to its old time than to that one.
+            let way_back = step(tail.last, back.first);
+            let isolated = count == 1 && records <= 2 && advances == 0 && way_back > 0;
+            let resumes = gap >= -JUMP_US
+                && (gap <= JUMP_US.max(missing * 2 * usual)
+                    || (isolated && gap <= STRAY_US.min(way_back / ABNORMAL)));
+            if resumes && abnormal(step(last, run[0].first)) && abnormal(way_back) {
                 return Some(count);
             }
         }

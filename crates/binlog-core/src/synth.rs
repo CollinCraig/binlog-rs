@@ -9,6 +9,9 @@ use std::fmt;
 use crate::format::{FieldType, FmtError, FormatDef, FMT_TYPE, HEAD1, HEAD2};
 
 /// A value to encode into one field of a synthetic record.
+///
+/// An integer that is too large for its field keeps only its low bytes, as
+/// a C cast in the autopilot does: 400.0 in a `c` field reads back as -255.36.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Val<'v> {
     /// Signed integer. For scaled fields this is the raw stored integer.
@@ -38,7 +41,8 @@ pub enum SynthError {
         /// Values passed in.
         got: usize,
     },
-    /// The value at this index cannot be stored in its field type.
+    /// The value at this index is of the wrong kind for its field type, for
+    /// example a string for a number. A number out of range is not an error.
     TypeMismatch(usize),
 }
 

@@ -194,7 +194,8 @@ impl<'a> Reader<'a> {
     }
 
     /// Resolves a named field in the current layout to its unit and raw
-    /// FMTU multiplier. Either dictionary entry may still be missing.
+    /// FMTU multiplier. Either dictionary entry may still be missing. See
+    /// [`field_multiplier`](Self::field_multiplier) before applying the factor.
     pub fn field_metadata(&self, type_id: u8, name: &str) -> Option<(Option<&str>, Option<f64>)> {
         let format = self.format(type_id)?;
         let index = format.field_index(name)?;
@@ -227,9 +228,14 @@ impl<'a> Reader<'a> {
 
     /// The multiplier of one field, resolved through `FMTU` and `MULT`.
     ///
-    /// The multiplier converts the logged value to the base unit. Scaling
-    /// implied by the format character (`c`, `C`, `e`, `E`, `L`) is applied
-    /// by the field accessors already and is separate from this factor.
+    /// The multiplier converts the stored number to the base unit. For the
+    /// scaled format characters (`c`, `C`, `e`, `E`, `L`) ArduPilot normally
+    /// logs the scale itself as the multiplier, for example 1e-7 for
+    /// `GPS.Lat`. The field accessors have applied that scale already, so do
+    /// not multiply their result by this factor again.
+    ///
+    /// The factor is returned as logged. ArduPilot logs the id `-` ("no
+    /// multiplier") with a factor of 0, which is not meant to be applied.
     pub fn field_multiplier(&self, format: &FormatDef, field: usize) -> Option<f64> {
         let id = *format.mult_ids()?.as_bytes().get(field)?;
         self.mults.get(&id).copied()

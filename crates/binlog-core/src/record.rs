@@ -65,7 +65,11 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// The raw bytes of a string field, cut at the first NUL byte.
+    /// The bytes of a string value, cut at the first NUL byte.
+    ///
+    /// A [`Str`](Self::Str) that was cut in the middle of a character no
+    /// longer holds the bytes of that character;
+    /// [`Record::bytes`](crate::Record::bytes) returns them too.
     pub fn as_bytes(&self) -> Option<&'a [u8]> {
         match *self {
             Value::Str(s) => Some(s.as_bytes()),
@@ -208,10 +212,15 @@ impl<'a, 'f> Record<'a, 'f> {
         self.value(index)?.as_str()
     }
 
-    /// Field `index` as the raw bytes of a string field.
+    /// Field `index` as the raw bytes of a string field, cut at the first
+    /// NUL byte. Unlike [`str`](Self::str) this keeps the bytes of a
+    /// character that the field width cut in two.
     #[inline]
     pub fn bytes(&self, index: usize) -> Option<&'a [u8]> {
-        self.value(index)?.as_bytes()
+        if !self.format.fields().get(index)?.ty().is_string() {
+            return None;
+        }
+        self.raw_field(index).map(trim_nul)
     }
 
     /// The stored bytes of field `index`, exactly as they are in the log:
@@ -398,6 +407,25 @@ mod tests {
         let record = Record::new(&payload, &def, 0);
         assert_eq!(record.str(0).map(str::len), Some(63));
         assert_eq!(record.raw_field(0).map(<[u8]>::len), Some(64));
+    }
+
+    #[test]
+    fn bytes_keep_a_character_cut_by_the_field_width() {
+        // `bytes` used to go through the text decoder, which drops the cut
+        // character, so names that differ only in its bytes became equal.
+        let def = FormatDef::new(5, "T", "nnB", "A,B,C").unwrap();
+        let record = Record::new(b"caf\xc3caf\xe2\x07", &def, 0);
+        assert_eq!(record.str(0), Some("caf"));
+        assert_eq!(record.bytes(0), Some(&b"caf\xc3"[..]));
+        assert_eq!(record.bytes(1), Some(&b"caf\xe2"[..]));
+        // Not a string field, and past the last field.
+        assert_eq!(record.bytes(2), None);
+        assert_eq!(record.bytes(3), None);
+        // The text still ends at the first NUL byte, and a field the
+        // payload does not fully hold has no bytes.
+        let record = Record::new(b"a\0b\0caf", &def, 0);
+        assert_eq!(record.bytes(0), Some(&b"a"[..]));
+        assert_eq!(record.bytes(1), None);
     }
 
     #[test]

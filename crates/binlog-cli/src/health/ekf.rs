@@ -727,16 +727,16 @@ mod tests {
                     // Pairs of records share a timestamp.
                     t_us: i / 2 * 10_000,
                     sv: (r % 1000) as f64 * 0.001,
-                    sp: (r >> 10 & 0xfff) as f64 * 0.0005,
+                    sp: ((r >> 10) & 0xfff) as f64 * 0.0005,
                     sh: if r % 97 == 0 {
                         f64::NAN
                     } else {
-                        (r >> 22 & 0xff) as f64 * 0.01
+                        ((r >> 22) & 0xff) as f64 * 0.01
                     },
-                    sm: (r >> 30 & 0x3ff) as f64 * 0.002,
+                    sm: ((r >> 30) & 0x3ff) as f64 * 0.002,
                     fs: u64::from(r % 5000 == 0) << 2,
-                    ts: r >> 40 & 0x3,
-                    ss: r >> 50 & 0x3ff,
+                    ts: (r >> 40) & 0x3,
+                    ss: (r >> 50) & 0x3ff,
                     pi: (r % 11 != 0).then_some(primary),
                 };
                 vecs.entry(core).or_default().push(s);

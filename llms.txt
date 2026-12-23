@@ -29,15 +29,16 @@ Core `overall` remains the worst of `vibration`, `ekf`, and `battery`.
     cargo test --workspace
     cargo build --release
 
-GitHub Actions runs these four checks on Ubuntu (.github/workflows/ci.yml),
-and the tests again on Rust 1.85 (the minimum supported version) and on
-aarch64-unknown-linux-gnu.
+GitHub Actions runs these four checks and `cargo doc` on Ubuntu
+(.github/workflows/ci.yml), and the tests again on Rust 1.85 (the minimum
+supported version), on Windows, on macOS and on aarch64-unknown-linux-gnu.
 Numeric `vX.Y.Z` tags run .github/workflows/release.yml to test, build four
-target archives containing `binlog` and `LICENSE` (aarch64/x86_64 Linux musl,
-aarch64 macOS, x86_64 Windows), verify matching `binlog --version` output,
+target archives containing `binlog`, `LICENSE` and `README.md`
+(aarch64/x86_64 Linux musl, aarch64 macOS, x86_64 Windows), verify matching `binlog --version` output,
 write SHA256SUMS.txt, and create a draft GitHub Release for separate
-publication. The automated tests use synthetic data; real-aircraft .bin files
-and hardware logs require separate validation.
+publication. The automated tests use synthetic data and the two SITL logs in
+examples/logs/; real-aircraft .bin files and hardware logs require separate
+validation.
 
 ## Repository
 
@@ -52,7 +53,8 @@ and hardware logs require separate validation.
   implement the subcommands. fft.rs computes accelerometer spectra.
 - Each crate has integration tests in its tests/ directory.
   crates/binlog-cli/tests/properties.rs holds the property tests (proptest)
-  for both crates; binlog-core itself has no dependencies of any kind.
+  for both crates, and verdicts.rs the ones that plant a fault and damage the
+  log around it; binlog-core itself has no dependencies of any kind.
 - README.md is the landing page: install, quickstart, commands, exit codes
   and how binlog is compared with pymavlink. docs/BENCHMARKS.md keeps the
   benchmark numbers. docs/REFERENCE.md documents CLI options,

@@ -22,11 +22,14 @@ section of a version as the notes of its GitHub Release.
   against pymavlink 2.4.50 on a 100 MB log built from the tracked SITL
   flight, with the results in `benchmarks/pymavlink-100mb.json`.
 - `--all-fields` and `--json` options for the `throughput` example.
-- Eleven property tests (proptest) for the parser and every command.
+- Fourteen property tests (proptest) for the parser and every command. Three
+  of them plant a fault in a healthy flight, damage the log around it, and
+  check that `health` still reports the fault.
 - Integration tests that run `summary`, `health`, `diff` and `export` on the
   two sample logs (`crates/binlog-cli/tests/sample_logs.rs`).
-- CI on Rust 1.85, the minimum supported version, and on
-  `aarch64-unknown-linux-gnu` (Raspberry Pi 5) on an arm64 runner.
+- CI on Rust 1.85, the minimum supported version, on Windows, on macOS, and
+  on `aarch64-unknown-linux-gnu` (Raspberry Pi 5) on an arm64 runner. CI also
+  fails on `cargo doc` warnings.
 - crates.io metadata for `binlog-core` and `binlog-rs`, a `LICENSE` file in
   each crate, and `include` lists that keep the packages to sources and
   tests.
@@ -95,6 +98,43 @@ section of a version as the notes of its GitHub Release.
   compared that zero as a measurement. They are now `null` in the JSON, `n/a`
   in the text and `not_comparable` in `diff`. In the library, the fields of
   `Ratios` are now `Option<RatioStats>`.
+- In a file joined from two flights, `health` mixed the two when the clock
+  started again. That hid a voltage dip or a compass problem, invented lane
+  switches, and measured the battery sag from a lower resting voltage.
+- The battery sag could pass when the log started in flight with a steady
+  current, or when one current sample was far too high.
+- The second EKF core of old firmware (`NKF9`, `XKF9`) was not read, so a
+  failing primary core 1 passed. A switch to a core with no records counts
+  now.
+- `ERR` `EKF_PRIMARY` was named `FAILED_TO_INITIALISE`, and a switch to core 0
+  read as a resolved error. Both are now `PRIMARY_LANE_CHANGED` and a warning.
+- `diff` ignored a new `FLIGHT_MODE` error for mode 0.
+- The ArduSub failsafe `PILOT_INPUT` was graded as a warning. It now fails the
+  timeline.
+- Motor saturation was `no_data` on old logs with `RCOU` columns `Ch1` to
+  `Ch4`.
+- Vibration was `no_data` when the time between accelerometer samples kept
+  alternating between two values. Accelerometer samples logged as doubles past
+  the 32-bit range were left out.
+- Old `GPS` records with the time of the GPS week in `TimeMS` made a flight of
+  minutes last for days.
+- `diff` counted a change of exactly the allowance as a regression, because
+  0.2 minus 0.15 is a little more than 0.05 in binary.
+- `diff --json` could change between runs when two damaged parameter names
+  read as the same text.
+- JSON Lines rows had the same key twice when a column was named `type` or
+  repeated a name. The later one now gets a number, as in `type_2`.
+- A CSV row of one empty text was a blank line, which readers skip. It is now
+  `""`.
+- `export --type BAT,BAT` failed for CSV and warned about missing records for
+  JSON Lines.
+- `export --output NUL` failed on Windows.
+- An argument that is not valid Unicode crashed `binlog` with exit code 101.
+  It now exits 2 with a message.
+- `Record::bytes` dropped the bytes of a character cut by the field width.
+- Report numbers near the top of the 64-bit range became `null`.
+- `benchmarks/compare_pymavlink.py` kept timing when the two parsers counted
+  different records. It now stops.
 
 ## [0.2.0] - 2026-12-12
 

@@ -35,8 +35,8 @@ cargo test --workspace
 ```
 
 The minimum supported Rust version is 1.85. CI builds and tests on stable and
-on 1.85, for x86_64 and for `aarch64-unknown-linux-gnu` (the Raspberry Pi 5
-target, on an arm64 runner).
+on 1.85, for x86_64 Linux and for `aarch64-unknown-linux-gnu` (the Raspberry
+Pi 5 target, on an arm64 runner), and on stable for Windows and macOS.
 
 Basic workflow on your own DataFlash logs (examples assume an installed
 `binlog` on `PATH`, or run `./target/release/binlog` from a local build):
@@ -258,9 +258,10 @@ A **regression** is one of three things:
 2. A graded metric that moved in its bad direction by more than its
    allowance. The allowance is `--tolerance` percent of the baseline value
    (default 25), but never less than the noise floor of the metric.
-3. An error (`ERR` record with a non-zero code) that occurs more often in the
-   candidate than in the baseline. Code 0 means "error resolved" and never
-   counts.
+3. An error (`ERR` record) that occurs more often in the candidate than in
+   the baseline. Code 0 means "error resolved" and never counts, except for
+   `FLIGHT_MODE` (a failed change to mode 0) and `EKF_PRIMARY` (a switch to
+   core 0), whose code is a number and not a state.
 
 | Metric | Worse when | Noise floor |
 |---|---|---|
@@ -315,6 +316,8 @@ $ binlog export flight.bin --type IMU,VIBE --format jsonl --output imu_vibe.json
   the records of the other layout are left out and a warning on standard
   error says how many. JSON Lines names every column in every row and keeps
   them all.
+* JSON keys are unique. A column that repeats a name, or is itself named
+  `type`, gets a number: `type_2`.
 * If a requested message type has zero records in the log, `binlog` prints a
   warning to standard error and exits `0`.
 * 32-bit floats use shortest round-trip formatting (`12.6`, not
@@ -358,9 +361,9 @@ The four `triage` indicators are:
 | Triage indicator | Sources and thresholds | Limitations |
 |---|---|---|
 | Compass interference (`compass`) | Pairs primary `MAG` (`I == 0`) field magnitude with the nearest non-negative (`>= 0 A`) primary `BAT` current (`CURR` fallback) within 250 ms. Needs at least 8 pairs, current std dev >= 1 A, and finite positive mean field magnitude (otherwise `no_data`; nonfinite calculations also yield `no_data`). Warns when absolute Pearson correlation >= 0.8 and magnetic field std dev >= 5% of mean. | Correlation alone cannot establish the source of interference; negative current samples are ignored. |
-| Error and failsafe timeline (`timeline`) | Preserves `ERR` and `EV` codes, labels, and timestamps (`time_us`), plus independent chronological `XKF4` and `NKF4` primary lane (`PI`) changes (untimed `PI` observations are excluded from lane comparisons). Fails on `FAILSAFE_OCCURRED` (including any nonzero `FAILSAFE_FENCE` breach bitmask), `CRASH`, `LOSS_OF_CONTROL`, `EV` 51 (`PARACHUTE_RELEASED`), and `EV` 54 (`MOTORS_EMERGENCY_STOPPED`). Warns on lane changes, `MODE_CHANGE_FAILED` (including `FLIGHT_MODE` `ECode == 0`, since `ECode` is the mode number that failed to enter), `EV` 19 (`LOST_GPS`), `EV` 34 (`AUTOTUNE_FAILED`), `EV` 59 (`ROTOR_SPEED_BELOW_CRITICAL`), and other nonzero `ERR` codes. Other `ECode == 0` entries are treated as resolved and pass. `reasons` reports the first worst triggering event (with `(+N more)` if additional triggering events exist). | Only events logged in `ERR`, `EV`, `XKF4`, or `NKF4` are represented. |
+| Error and failsafe timeline (`timeline`) | Preserves `ERR` and `EV` codes, labels, and timestamps (`time_us`), plus independent chronological `XKF4` and `NKF4` primary lane (`PI`) changes (compared within one flight; untimed `PI` observations are excluded). Fails on `FAILSAFE_OCCURRED` (including any nonzero `FAILSAFE_FENCE` breach bitmask), `CRASH`, `LOSS_OF_CONTROL`, `EV` 51 (`PARACHUTE_RELEASED`), and `EV` 54 (`MOTORS_EMERGENCY_STOPPED`). Warns on lane changes (including `EKF_PRIMARY` `ECode == 0`, a switch to core 0), `MODE_CHANGE_FAILED` (including `FLIGHT_MODE` `ECode == 0`, since `ECode` is the mode number that failed to enter), `EV` 19 (`LOST_GPS`), `EV` 34 (`AUTOTUNE_FAILED`), `EV` 59 (`ROTOR_SPEED_BELOW_CRITICAL`), and other nonzero `ERR` codes. Other `ECode == 0` entries are treated as resolved and pass. `reasons` reports the first worst triggering event (with `(+N more)` if additional triggering events exist). | Only events logged in `ERR`, `EV`, `XKF4`, or `NKF4` are represented. |
 | Voltage dips (`voltage_dips`) | Compares consecutive primary `BAT` (`CURR` fallback) voltage readings above 0.5 V strictly increasing in time and at most 1 s apart (samples <= 0.5 V are ignored as implausible, matching the battery check). Drops >= 10% warn; drops >= 20% fail (fractions within one `f32` epsilon of 10% or 20% snap to the threshold). | Pack voltage alone cannot confirm a flight-controller brownout. Because the 10%/20% thresholds are chemistry-agnostic, aggressive load steps on a Li-ion pack can pass `battery` sag limits while warning here. |
-| Output saturation (`saturation`) | Graded only when the `MSG` firmware banner identifies `copter` (other or unknown vehicles report `no_data`). Inspects `RCOU` `C1` through `C4` values in `800..=2200` us, counting samples with any channel >= 1950 us (`ceiling_samples`) and tracking the largest simultaneous spread (`max_spread_us`). Any ceiling hit warns. | Candidate motor channels only; interpret against the copter's actual output mapping and endpoints. |
+| Output saturation (`saturation`) | Graded only when the `MSG` firmware banner identifies `copter` (other or unknown vehicles report `no_data`). Inspects `RCOU` `C1` through `C4` (`Ch1` through `Ch4` in old logs) values in `800..=2200` us, counting samples with any channel >= 1950 us (`ceiling_samples`) and tracking the largest simultaneous spread (`max_spread_us`). Any ceiling hit warns. | Candidate motor channels only; interpret against the copter's actual output mapping and endpoints. |
 
 ### Vibration
 
@@ -388,7 +391,7 @@ The accelerometer spectrum is a Welch estimate on the primary IMU (`AccX`,
 * one-sided PSD `2 |X|^2 / (fs * sum(w^2))` in (m/s/s)^2/Hz and amplitude
   spectrum `2 |X| / sum(w)` in m/s/s,
 * sample rate estimated from logged timestamps (mean of steps within 50% of the
-  median step),
+  median step, or the median itself if no step is that near),
 * top peaks per axis above 5 Hz (or above the first non-DC bin when
   Nyquist <= 10 Hz) by prominence, with log-parabolic interpolation between
   bins,
@@ -403,7 +406,8 @@ rate only when fast IMU logging is enabled in `LOG_BITMASK`; the report adds a
 
 `XKF4` (EKF3) is preferred, with `NKF4` (EKF2) as fallback. Only primary-core
 rows are graded (`C == PI` when both columns are present, otherwise the first
-core).
+core). Old firmware without the `C` column logs its second core as `XKF9` or
+`NKF9`, which is read as core 1.
 
 | Metric | Warn | Fail |
 |---|---|---|
@@ -446,7 +450,7 @@ only two give a value, so that one bad sample cannot halve the result):
 1. least-squares fit of `V = V0 - R * I - k * Q` (where `k * Q` absorbs
    discharge slope),
 2. median `dV / dI` across load steps of at least 2 A within 0.5 s,
-3. slope of median voltage across eight current bins.
+3. slope of mean voltage across eight current bins.
 
 It is reported alongside the autopilot's `BAT.Res` only when current span
 (97.5th minus 2.5th percentile) is at least 3 A, tagged with quality `good`,
@@ -666,7 +670,11 @@ Notes for consumers:
   (`dip_time_us` is `null` unless the worst voltage drop reaches 10%).
 * Legacy logs with `TimeMS` instead of `TimeUS` are converted to microseconds. A
   `MODE`, `ERR` or `EV` record without a time column of its own takes the
-  time of the timestamped record before it.
+  time of the timestamped record before it. In the `GPS` messages of old logs
+  `TimeMS` is the time of the GPS week, so their `T` column is read instead.
+* In a file joined from two flights the clock starts again. A step back of
+  more than 1 s begins a new flight, and voltage dips, compass pairs and lane
+  changes are only looked for within one flight.
 * Non-finite samples (NaN, infinity) are left out of the vibration and
   battery statistics; a gap in the current or in the charge counter holds
   the last valid value.
@@ -941,8 +949,9 @@ parser's bounds checks:
   plus 10,000 out-of-range ones, whatever the size of the log. EKF
   samples are collected in fixed-size blocks, so memory stays bounded by the
   series `health` needs. A crafted log of millions of 7-byte `XKF4` records
-  still costs about 15 times its size (80 bytes of exact state per sample);
-  real `XKF4` records are about 44 bytes.
+  still costs about 15 times its size (80 bytes of exact state per sample),
+  and one of 4-byte `BAT` records about 27 times; real `XKF4` and `BAT`
+  records are about 44 bytes.
 * Counters derived from log values (for example the clip count summed over
   IMUs) saturate instead of wrapping, so an absurd value cannot turn a
   failure into a pass.
@@ -985,12 +994,14 @@ Notes:
   Latin-1.
 * A text that fills its field and ends in the middle of a multi-byte UTF-8
   character was cut to the field width by the autopilot. It decodes as a
-  string without the cut character.
+  string without the cut character; `Record::bytes` keeps its bytes.
 * Strings stop at the first NUL byte, matching `pymavlink`. `Record::raw_field`
   returns the full untrimmed, unscaled bytes of any field (used for binary
   columns such as `FILE.Data`).
 * Scaled fields decode to `f64` in engineering units; the raw integer bytes
-  remain accessible via `Record::raw_field`.
+  remain accessible via `Record::raw_field`. ArduPilot normally logs that
+  same scale as the field's `MULT` factor, so do not multiply a decoded value
+  by `Reader::field_multiplier` again.
 
 ## Verification
 
@@ -1032,12 +1043,21 @@ spliced and padded, and check that:
   with `bytes_parsed` equal to the sum of the records handed out;
 * a log cut at any byte loses only the cut record, and garbage between two
   records costs no record;
-* every report serialises to JSON that parses, and a log never regresses
-  against itself.
+* every report serialises to JSON that parses, every CSV row is as wide as
+  its header, and a log never regresses against itself.
+
+Three more (`crates/binlog-cli/tests/verdicts.rs`) check the verdicts. Each
+case plants one fault in a healthy flight (a vibration level, clipping, an EKF
+ratio or fault bit, a low cell, a voltage dip, a crash, an emergency stop,
+motor saturation) and checks that `health` still reports it when records of
+NaN sit next to it, when its own timestamp is wrong, when the log is cut
+after it, and when a healthy flight with its own clock is joined on. Junk
+between records changes no finding.
 
 They live in the CLI crate so that `binlog-core` keeps an empty dependency
 list, dev-dependencies included; CI checks that with `cargo tree`. For a
-longer soak: `PROPTEST_CASES=100000 cargo test --release --test properties`.
+longer soak: `PROPTEST_CASES=100000 cargo test --release --test properties`
+(or `--test verdicts`).
 
 ### Historical SITL cross-check (v0.1.0, unbundled log)
 
@@ -1195,13 +1215,13 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release
-```
-
-Generated API documentation follows `#![warn(missing_docs)]` in both crates:
-
-```sh
 cargo doc --workspace --no-deps
 ```
+
+The tests run again on Rust 1.85, on Windows, on macOS and on arm64 Linux.
+The `cargo doc` check fails on any rustdoc warning, such as a broken link. A
+public item without a description fails the Clippy check, because both crates
+set `#![warn(missing_docs)]`.
 
 The release workflow (`.github/workflows/release.yml`) runs on numeric
 `vX.Y.Z` tags (`v[0-9]+.[0-9]+.[0-9]+`) and by hand (`workflow_dispatch`):

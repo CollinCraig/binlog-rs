@@ -58,8 +58,8 @@ binlog export examples/logs/sitl_hover.bin --type BAT --format csv --output bat.
 ```
 
 `binlog diff` exits `3` here: the EKF verdict goes from `pass` to `warn`,
-with two lane switches and three new errors (`EKFCHECK`, `FAILSAFE_EKFINAV`,
-`EKF_PRIMARY`). The two logs come from different firmware versions, so the
+with two lane switches and new errors from three subsystems (`EKFCHECK`,
+`FAILSAFE_EKFINAV`, `EKF_PRIMARY`). The two logs come from different firmware versions, so the
 parameter list differs as well; `diff` notes the firmware change.
 
 ## Commands
@@ -124,7 +124,7 @@ Every option, the thresholds and sample output are in the
 
 * **Record counts:** `benchmarks/compare_pymavlink.py` builds a 100 MB log from
   the bundled hover, and both parsers must count the same records for every
-  message type before anything is timed.
+  message type, or the run stops without a result.
 * **Field values:** during v0.1.0, every field of one ArduCopter SITL log was
   compared value by value with no mismatches. That is one log from one
   simulator; real-aircraft logs and the four format characters that log
@@ -228,8 +228,9 @@ Everything else lives in [docs/REFERENCE.md](docs/REFERENCE.md):
 | [Development and releases](docs/REFERENCE.md#development) | CI checks and the release workflow |
 
 CI runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` and `cargo build --release` on Ubuntu, and the tests
-again on Rust 1.85 and on `aarch64-unknown-linux-gnu`. Changes are listed in
+`cargo test --workspace`, `cargo build --release` and `cargo doc` on Ubuntu,
+and the tests again on Rust 1.85, on Windows, on macOS and on
+`aarch64-unknown-linux-gnu`. Changes are listed in
 [CHANGELOG.md](CHANGELOG.md).
 
 ## License

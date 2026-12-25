@@ -579,7 +579,15 @@ pub fn compare_metric(
     let (moved, allowed) = (round_to(delta, 6), round_to(allowed, 6));
     out.delta = Some(moved);
     out.delta_pct = (b != 0.0)
-        .then(|| 100.0 * delta / b.abs())
+        .then(|| {
+            // Preserve rounding for ordinary values, but avoid intermediate overflow.
+            let scaled = 100.0 * delta;
+            if scaled.is_finite() {
+                scaled / b.abs()
+            } else {
+                delta / b.abs() * 100.0
+            }
+        })
         .filter(|pct| pct.is_finite())
         .map(|pct| round_to(pct, 2));
     out.allowed_delta = Some(allowed);
@@ -1332,6 +1340,10 @@ mod tests {
         // Negative baselines: the percentage is of the magnitude.
         let m = high(Some(-10.0), Some(-20.0));
         assert_eq!((m.status, m.delta_pct), (Status::Improved, Some(-100.0)));
+
+        // Scaling the delta by 100 first would overflow even for a doubling.
+        let m = high(Some(f64::MAX / 2.0), Some(f64::MAX));
+        assert_eq!((m.status, m.delta_pct), (Status::Regressed, Some(100.0)));
 
         let low = |b, c| compare_metric("m", "u", Direction::LowerIsWorse, 0.05, None, b, c);
         // No tolerance: the floor alone decides.

@@ -592,7 +592,11 @@ pub fn resistance_binned(
     let mean_y = points.iter().map(|p| p.1).sum::<f64>() / m;
     let sxx: f64 = points.iter().map(|p| (p.0 - mean_x) * (p.0 - mean_x)).sum();
     let sxy: f64 = points.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
-    (sxx > 0.0).then(|| -sxy / sxx)
+    if sxx > 0.0 {
+        Some(-sxy / sxx)
+    } else {
+        None
+    }
 }
 
 /// Which currents are corrupt.
